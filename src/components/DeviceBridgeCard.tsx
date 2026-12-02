@@ -78,24 +78,32 @@ export function DeviceBridgeCard({
 
   const handleDownloadSilentLauncher = () => {
     if (!pairing) return;
-    const cleanServer = serverOrigin.replace(/["\r\n]/g, '');
+    const cleanServer = serverOrigin.replace(/[^a-zA-Z0-9:/._-]/g, '');
     const cleanPair = pairing.pairId.replace(/[^a-zA-Z0-9_-]/g, '');
     const cleanToken = pairing.token.replace(/[^a-zA-Z0-9_-]/g, '');
-    const vbsContent = [
-      'Set fso = CreateObject("Scripting.FileSystemObject")',
-      'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
-      'Set shell = CreateObject("Wscript.Shell")',
-      'shell.CurrentDirectory = dir',
-      `cmd = "node """ & dir & "\\tosh-pc-agent.mjs"" --server=""${cleanServer}"" --pair=""${cleanPair}"" --token=""${cleanToken}"""`,
-      'shell.Run cmd, 0, False',
+    const cmdContent = [
+      '@echo off',
+      'cd /d "%~dp0"',
+      'where node >nul 2>nul',
+      'if errorlevel 1 (',
+      '  echo Node.js was not found. Please install Node.js 22+ from https://nodejs.org',
+      '  pause',
+      '  exit /b 1',
+      ')',
+      'if not exist "%~dp0tosh-pc-agent.mjs" (',
+      '  echo Put tosh-pc-agent.mjs in this same folder first ^(Step 1^).',
+      '  pause',
+      '  exit /b 1',
+      ')',
+      `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList @('tosh-pc-agent.mjs', '--server=${cleanServer}', '--pair=${cleanPair}', '--token=${cleanToken}')"`,
       '',
     ].join('\r\n');
 
-    const blob = new Blob([vbsContent], { type: 'text/vbscript;charset=utf-8' });
+    const blob = new Blob([cmdContent], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'tosh-agent-silent.vbs';
+    a.download = 'tosh-agent-launcher.cmd';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -174,7 +182,7 @@ export function DeviceBridgeCard({
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors cursor-pointer"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  <span>2. Silent Launcher (.vbs)</span>
+                  <span>2. Windows Launcher (.cmd)</span>
                 </button>
                 <button
                   type="button"
@@ -195,7 +203,7 @@ export function DeviceBridgeCard({
               </div>
 
               <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-silent.vbs</code> to run hidden in the background. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
+                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-launcher.cmd</code>—it starts hidden in the background automatically. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
               </p>
 
               <div className="rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 break-all dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
