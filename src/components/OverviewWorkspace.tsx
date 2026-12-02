@@ -1,0 +1,543 @@
+import { useState } from 'react';
+import {
+  BatteryCharging,
+  Bluetooth,
+  Calendar,
+  Folder,
+  Lock,
+  Mail,
+  Moon,
+  Music,
+  Play,
+  Pause,
+  SkipForward,
+  Sun,
+  Terminal,
+  Unlock,
+  Volume2,
+  Wifi,
+} from 'lucide-react';
+import {
+  USER_AVATAR_URL,
+  WALLPAPER_URL,
+} from '../data/initialState';
+import {
+  AppId,
+  AppModule,
+  CalendarEvent,
+  DeviceTarget,
+  EmailMessage,
+  ExecutedAction,
+  MediaTrack,
+  SystemSettings,
+  TaskItem,
+  VirtualFile,
+} from '../types/tosh';
+
+interface OverviewWorkspaceProps {
+  deviceTarget: DeviceTarget;
+  onChangeDevice: (target: DeviceTarget) => void;
+  settings: SystemSettings;
+  onUpdateSettings: (patch: Partial<SystemSettings>) => void;
+  apps: AppModule[];
+  files: VirtualFile[];
+  emails: EmailMessage[];
+  events: CalendarEvent[];
+  tasks: TaskItem[];
+  mediaTracks: MediaTrack[];
+  activeTrackIndex: number;
+  isMediaPlaying: boolean;
+  onToggleMediaPlay: () => void;
+  onNextTrack: () => void;
+  terminalLines: string[];
+  actionLog: ExecutedAction[];
+  onQuickCommand: (prompt: string) => void;
+  viewportRef: React.RefObject<HTMLDivElement | null>;
+}
+
+const DOCK_APPS: Array<{ id: AppId; label: string; icon: typeof Terminal }> = [
+  { id: 'terminal', label: 'Terminal', icon: Terminal },
+  { id: 'files', label: 'Files', icon: Folder },
+  { id: 'calendar', label: 'Calendar', icon: Calendar },
+  { id: 'mail', label: 'Mail', icon: Mail },
+  { id: 'media', label: 'Media', icon: Music },
+];
+
+export function OverviewWorkspace({
+  deviceTarget,
+  onChangeDevice,
+  settings,
+  onUpdateSettings,
+  apps,
+  files,
+  emails,
+  events,
+  tasks,
+  mediaTracks,
+  activeTrackIndex,
+  isMediaPlaying,
+  onToggleMediaPlay,
+  onNextTrack,
+  terminalLines,
+  actionLog,
+  onQuickCommand,
+  viewportRef,
+}: OverviewWorkspaceProps) {
+  const [wallpaperBroken, setWallpaperBroken] = useState(false);
+  const [avatarBroken, setAvatarBroken] = useState(false);
+
+  const activeTrack = mediaTracks[activeTrackIndex] || mediaTracks[0];
+  const mailAuthorized = apps.find((a) => a.id === 'mail')?.authorized ?? false;
+  const activeWin = settings.activeWindow;
+
+  const brightnessCss = Math.max(0.2, settings.brightness / 100);
+
+  return (
+    <div className="space-y-6">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-[#F3F5F8]">
+            Device Command Center
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            Live state mirror for your active PC workstation and mobile handset.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-white/[0.06]">
+          <button
+            type="button"
+            onClick={() => onChangeDevice('pc')}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              deviceTarget === 'pc'
+                ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E232E] dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            Workstation PC
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeDevice('phone')}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              deviceTarget === 'phone'
+                ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E232E] dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            Mobile Phone
+          </button>
+        </div>
+      </div>
+
+      {/* Live Device Viewport */}
+      <div className="flex justify-center">
+        <div
+          ref={viewportRef}
+          style={{ filter: `brightness(${brightnessCss})` }}
+          className={`relative overflow-hidden rounded-xl border border-slate-300 bg-slate-900 text-white transition-all duration-200 dark:border-white/15 ${
+            deviceTarget === 'phone' ? 'w-full max-w-[380px]' : 'w-full'
+          }`}
+        >
+          {/* Wallpaper Layer */}
+          {!wallpaperBroken ? (
+            <img
+              src={WALLPAPER_URL}
+              alt="Device desktop backdrop"
+              referrerPolicy="no-referrer"
+              onError={() => setWallpaperBroken(true)}
+              className="absolute inset-0 h-full w-full object-cover opacity-55"
+            />
+          ) : (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950/40"
+            />
+          )}
+
+          {/* Measured Scrim & Night Shift Overlay */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-b from-black/70 via-black/45 to-black/80"
+          />
+          {settings.nightShift && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-amber-500/20 mix-blend-multiply"
+            />
+          )}
+
+          {/* Device OS Status Bar */}
+          <div className="relative z-10 flex items-center justify-between border-b border-white/10 bg-black/45 px-4 py-2 text-xs text-slate-200 backdrop-blur-md">
+            <div className="flex items-center gap-3">
+              <span className="font-medium text-white">
+                {deviceTarget === 'pc' ? 'Workstation OS' : 'TOSH Mobile'}
+              </span>
+              <span className="text-slate-400" aria-hidden="true">·</span>
+              <span className="capitalize text-slate-300">{settings.powerMode}</span>
+            </div>
+
+            <div className="flex items-center gap-3 font-mono tabular-nums">
+              {settings.doNotDisturb && (
+                <span className="inline-flex items-center gap-1 text-amber-300">
+                  <Moon className="h-3.5 w-3.5" />
+                  <span>DND</span>
+                </span>
+              )}
+              <Wifi className={`h-3.5 w-3.5 ${settings.wifi ? 'text-white' : 'text-slate-500'}`} />
+              <Bluetooth className={`h-3.5 w-3.5 ${settings.bluetooth ? 'text-white' : 'text-slate-500'}`} />
+              <span className="inline-flex items-center gap-1">
+                <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
+                <span>{settings.batteryPct}%</span>
+              </span>
+            </div>
+          </div>
+
+          {/* Main Device Content */}
+          <div className="relative z-10 p-4 sm:p-5 space-y-4 min-h-[340px]">
+            {settings.screenLock ? (
+              <div className="flex min-h-[290px] flex-col items-center justify-center space-y-4 text-center">
+                <Lock className="h-8 w-8 text-amber-400" />
+                <div className="space-y-1">
+                  <p className="font-display text-lg font-semibold text-white">Screen Locked</p>
+                  <p className="text-xs text-slate-300">
+                    Say &ldquo;Unlock my screen&rdquo; or click below to resume.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ screenLock: false })}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-white/15 px-4 py-2 text-xs font-medium text-white hover:bg-white/25 transition-colors cursor-pointer"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  <span>Unlock Device</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* User & Active Window Strip */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {!avatarBroken ? (
+                      <img
+                        src={USER_AVATAR_URL}
+                        alt="Workstation owner profile"
+                        referrerPolicy="no-referrer"
+                        onError={() => setAvatarBroken(true)}
+                        className="h-8 w-8 rounded-full object-cover border border-white/20 shrink-0"
+                      />
+                    ) : (
+                      <div className="flex h-8 w-8 items-center justify-center rounded-full bg-amber-500/20 text-xs font-semibold text-amber-300 shrink-0">
+                        TM
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-white truncate">toshmanu0@gmail.com</p>
+                      <p className="text-[11px] text-slate-300 tabular-nums">
+                        Brightness {settings.brightness}% · Volume {settings.volume}%
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Active App Window Frame */}
+                <div className="rounded-lg border border-white/15 bg-black/60 backdrop-blur-md p-4 min-h-[195px]">
+                  {activeWin === 'terminal' && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                        <span className="font-medium text-white">Terminal & Shell</span>
+                        <span className="font-mono text-[11px] text-slate-400">zsh · local</span>
+                      </div>
+                      <div className="font-mono text-xs space-y-1.5 text-slate-200 max-h-[135px] overflow-y-auto">
+                        {terminalLines.slice(-6).map((line, i) => (
+                          <div key={i} className="leading-relaxed">
+                            {line}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeWin === 'files' && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                        <span className="font-medium text-white">File Explorer</span>
+                        <span className="font-mono text-[11px] tabular-nums">{files.length} items</span>
+                      </div>
+                      <div className="divide-y divide-white/10 max-h-[135px] overflow-y-auto">
+                        {files.slice(0, 5).map((f) => (
+                          <div key={f.id} className="flex items-center justify-between py-1.5 text-xs">
+                            <span className="text-slate-100 truncate pr-2">{f.name}</span>
+                            <span className="text-slate-400 shrink-0">
+                              {f.folder}
+                              {f.subPath ? `/${f.subPath}` : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeWin === 'calendar' && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                        <span className="font-medium text-white">Today&apos;s Agenda & Tasks</span>
+                        <span className="font-mono text-[11px] tabular-nums">
+                          {events.length} events · {tasks.filter((t) => !t.done).length} open
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {events.slice(0, 3).map((ev) => (
+                          <div key={ev.id} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="text-slate-100 truncate">{ev.title}</span>
+                            <span className="font-mono text-[11px] text-amber-300 shrink-0 tabular-nums">
+                              {ev.time}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeWin === 'mail' && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                        <span className="font-medium text-white">Mail & Comms</span>
+                        <span className="text-[11px] text-slate-400">
+                          {mailAuthorized ? 'Authorized' : 'Restricted'}
+                        </span>
+                      </div>
+                      {!mailAuthorized ? (
+                        <div className="py-5 text-center space-y-2">
+                          <p className="text-xs text-slate-300">
+                            Mail access is currently restricted for TOSH.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => onQuickCommand('Check my inbox and draft a reply to Alex')}
+                            className="rounded-md bg-amber-500 px-3 py-1.5 text-xs font-medium text-slate-950 hover:bg-amber-400 cursor-pointer"
+                          >
+                            Test Authorization Flow
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-white/10 max-h-[135px] overflow-y-auto">
+                          {emails.slice(0, 3).map((m) => (
+                            <div key={m.id} className="py-1.5 space-y-0.5 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="font-medium text-white truncate">{m.subject}</span>
+                                <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                                  {m.status === 'draft' ? 'Draft' : m.timestamp}
+                                </span>
+                              </div>
+                              <p className="text-slate-400 truncate">{m.preview}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {activeWin === 'media' && activeTrack && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                        <span className="font-medium text-white">Media & Audio</span>
+                        <span className="font-mono text-[11px] tabular-nums">{activeTrack.duration}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3 pt-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-white truncate">{activeTrack.title}</p>
+                          <p className="text-xs text-slate-400 truncate">{activeTrack.artist}</p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={onToggleMediaPlay}
+                            aria-label={isMediaPlaying ? 'Pause media' : 'Play media'}
+                            className="flex h-9 w-9 items-center justify-center rounded-full bg-amber-500 text-slate-950 hover:bg-amber-400 cursor-pointer"
+                          >
+                            {isMediaPlaying ? (
+                              <Pause className="h-4 w-4 fill-current" />
+                            ) : (
+                              <Play className="h-4 w-4 fill-current ml-0.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onNextTrack}
+                            aria-label="Next track"
+                            className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 cursor-pointer"
+                          >
+                            <SkipForward className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeWin !== 'terminal' &&
+                    activeWin !== 'files' &&
+                    activeWin !== 'calendar' &&
+                    activeWin !== 'mail' &&
+                    activeWin !== 'media' && (
+                      <div className="py-6 text-center text-xs text-slate-300">
+                        Active module: <span className="font-medium text-white capitalize">{activeWin}</span>
+                      </div>
+                    )}
+                </div>
+
+                {/* App Switcher Dock */}
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  {DOCK_APPS.map((d) => {
+                    const Icon = d.icon;
+                    const isActive = activeWin === d.id;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ activeWindow: d.id })}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          isActive
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'bg-black/45 text-slate-200 hover:bg-black/65'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span className={deviceTarget === 'phone' ? 'hidden' : 'inline'}>{d.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 4-Column Quick Controls Strip */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-white/10 dark:bg-[#12151C]">
+          <div className="flex items-center justify-between text-xs mb-2">
+            <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+              <Sun className="h-3.5 w-3.5 text-amber-500" />
+              Brightness
+            </span>
+            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {settings.brightness}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={15}
+            max={100}
+            value={settings.brightness}
+            onChange={(e) => onUpdateSettings({ brightness: Number(e.target.value) })}
+            aria-label="Screen brightness"
+            className="w-full accent-amber-500 cursor-pointer"
+          />
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-white/10 dark:bg-[#12151C]">
+          <div className="flex items-center justify-between text-xs mb-2">
+            <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+              <Volume2 className="h-3.5 w-3.5 text-amber-500" />
+              Audio Level
+            </span>
+            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {settings.volume}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={settings.volume}
+            onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) })}
+            aria-label="Master audio volume"
+            className="w-full accent-amber-500 cursor-pointer"
+          />
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex items-center justify-between gap-2 dark:border-white/10 dark:bg-[#12151C]">
+          <div>
+            <p className="text-xs font-medium text-slate-900 dark:text-white">Night Shift</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Warm optical tint</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ nightShift: !settings.nightShift })}
+            className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              settings.nightShift
+                ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-white/[0.06] dark:text-slate-300'
+            }`}
+          >
+            {settings.nightShift ? 'On' : 'Off'}
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex items-center justify-between gap-2 dark:border-white/10 dark:bg-[#12151C]">
+          <div>
+            <p className="text-xs font-medium text-slate-900 dark:text-white">Do Not Disturb</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Silence alerts</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ doNotDisturb: !settings.doNotDisturb })}
+            className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              settings.doNotDisturb
+                ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-white/[0.06] dark:text-slate-300'
+            }`}
+          >
+            {settings.doNotDisturb ? 'On' : 'Off'}
+          </button>
+        </div>
+      </div>
+
+      {/* Recent Operations Log */}
+      <div className="rounded-xl border border-slate-200 bg-white dark:border-white/10 dark:bg-[#12151C]">
+        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-white/10">
+          <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+            Recent Operations
+          </h2>
+          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {actionLog.length} total
+          </span>
+        </div>
+
+        {actionLog.length === 0 ? (
+          <div className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            No autonomous operations recorded yet. Issue a command to TOSH to see live execution traces.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500 dark:border-white/10 dark:text-slate-400">
+                  <th className="px-4 py-2.5 font-medium">Time</th>
+                  <th className="px-4 py-2.5 font-medium">Module</th>
+                  <th className="px-4 py-2.5 font-medium">Operation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-white/10">
+                {actionLog.slice(0, 6).map((entry) => (
+                  <tr key={entry.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.02]">
+                    <td className="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      {entry.timestamp}
+                    </td>
+                    <td className="px-4 py-2.5 capitalize text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      {entry.appId}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-900 dark:text-slate-100">{entry.summary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,391 @@
+import { useMemo, useState } from 'react';
+import {
+  FileText,
+  Folder,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { FileFolder, VirtualFile } from '../types/tosh';
+
+interface FileOrganizerProps {
+  files: VirtualFile[];
+  onCreateFile: (name: string, folder: FileFolder, previewText: string) => void;
+  onMoveFile: (fileId: string, folder: FileFolder) => void;
+  onDeleteFile: (fileId: string) => void;
+  onImportLocalFiles: (imported: VirtualFile[]) => void;
+  onAutoOrganize: (folder: FileFolder | 'All') => void;
+  isProcessing: boolean;
+}
+
+const FOLDERS: Array<FileFolder | 'All'> = ['All', 'Downloads', 'Desktop', 'Documents', 'Media', 'Projects'];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function FileOrganizer({
+  files,
+  onCreateFile,
+  onMoveFile,
+  onDeleteFile,
+  onImportLocalFiles,
+  onAutoOrganize,
+  isProcessing,
+}: FileOrganizerProps) {
+  const [selectedFolder, setSelectedFolder] = useState<FileFolder | 'All'>('Downloads');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(files[0]?.id || null);
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileContent, setNewFileContent] = useState('');
+  const [localBridgeMsg, setLocalBridgeMsg] = useState<string | null>(null);
+
+  const filteredFiles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return files.filter((f) => {
+      const folderMatch = selectedFolder === 'All' || f.folder === selectedFolder;
+      const queryMatch =
+        !q ||
+        f.name.toLowerCase().includes(q) ||
+        f.category.toLowerCase().includes(q) ||
+        (f.subPath && f.subPath.toLowerCase().includes(q));
+      return folderMatch && queryMatch;
+    });
+  }, [files, selectedFolder, searchQuery]);
+
+  const activeFile = files.find((f) => f.id === selectedFileId) || filteredFiles[0] || null;
+
+  const handleConnectLocalFolder = async () => {
+    setLocalBridgeMsg(null);
+    const picker = (window as unknown as {
+      showDirectoryPicker?: () => Promise<{
+        name: string;
+        values: () => AsyncIterable<{ kind: string; name: string; getFile?: () => Promise<File> }>;
+      }>;
+    }).showDirectoryPicker;
+
+    if (!picker) {
+      setLocalBridgeMsg('Local directory picker requires a Chromium desktop window outside restricted sandboxes.');
+      return;
+    }
+
+    try {
+      const dirHandle = await picker();
+      const imported: VirtualFile[] = [];
+      let count = 0;
+      for await (const entry of dirHandle.values()) {
+        if (entry.kind === 'file' && entry.getFile && count < 25) {
+          const fileObj = await entry.getFile();
+          const ext = fileObj.name.split('.').pop()?.toLowerCase() || '';
+          const category =
+            ['png', 'jpg', 'jpeg', 'webp'].includes(ext)
+              ? 'image'
+              : ['ts', 'tsx', 'js', 'py', 'json'].includes(ext)
+              ? 'code'
+              : ['zip', 'pkg', 'dmg', 'tar'].includes(ext)
+              ? 'archive'
+              : ['csv', 'xlsx'].includes(ext)
+              ? 'spreadsheet'
+              : ['mp3', 'wav', 'm4a'].includes(ext)
+              ? 'audio'
+              : 'document';
+
+          imported.push({
+            id: `local-${Date.now()}-${count}`,
+            name: fileObj.name,
+            folder: 'Desktop',
+            subPath: dirHandle.name,
+            category,
+            sizeBytes: fileObj.size,
+            modifiedAt: new Date(fileObj.lastModified).toISOString().slice(0, 16).replace('T', ' '),
+            previewText: `Mounted from local folder "${dirHandle.name}"`,
+            source: 'local',
+          });
+          count += 1;
+        }
+      }
+      if (imported.length > 0) {
+        onImportLocalFiles(imported);
+        setSelectedFolder('Desktop');
+        setLocalBridgeMsg(`Mounted ${imported.length} files from "${dirHandle.name}" into Desktop.`);
+      } else {
+        setLocalBridgeMsg(`Folder "${dirHandle.name}" contained no readable files.`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setLocalBridgeMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not open local folder in this browser context.'
+      );
+    }
+  };
+
+  const handleCreateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFileName.trim()) return;
+    const targetFolder: FileFolder = selectedFolder === 'All' ? 'Documents' : selectedFolder;
+    onCreateFile(newFileName.trim(), targetFolder, newFileContent.trim());
+    setNewFileName('');
+    setNewFileContent('');
+    setShowNewForm(false);
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-[#F3F5F8]">
+            File Organizer
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            Inspect directories, connect local disk folders, or ask TOSH to sort cluttered folders automatically.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleConnectLocalFolder}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-[#12151C] dark:text-slate-200 dark:hover:bg-white/[0.05] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <HardDrive className="h-3.5 w-3.5" />
+            <span>Connect Local Folder</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onAutoOrganize(selectedFolder)}
+            disabled={isProcessing}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Auto-Organize {selectedFolder === 'All' ? 'All' : selectedFolder}</span>
+          </button>
+        </div>
+      </div>
+
+      {localBridgeMsg && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300">
+          {localBridgeMsg}
+        </div>
+      )}
+
+      {/* Main Split Explorer */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Folder Sidebar */}
+        <div className="lg:col-span-3 rounded-xl border border-slate-200 bg-white p-3 space-y-1 dark:border-white/10 dark:bg-[#12151C]">
+          {FOLDERS.map((folder) => {
+            const count =
+              folder === 'All' ? files.length : files.filter((f) => f.folder === folder).length;
+            const active = selectedFolder === folder;
+            return (
+              <button
+                key={folder}
+                type="button"
+                onClick={() => setSelectedFolder(folder)}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 truncate">
+                  {active ? <FolderOpen className="h-4 w-4 shrink-0" /> : <Folder className="h-4 w-4 shrink-0" />}
+                  <span className="truncate">{folder}</span>
+                </span>
+                <span className="font-mono tabular-nums text-[11px] opacity-75">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* File Table + Toolbar */}
+        <div className="lg:col-span-9 space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-white dark:border-white/10 dark:bg-[#12151C]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-3 dark:border-white/10">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter files by name or subfolder..."
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-white/[0.04] dark:text-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowNewForm((prev) => !prev)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/[0.05] cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New File</span>
+              </button>
+            </div>
+
+            {showNewForm && (
+              <form
+                onSubmit={handleCreateSubmit}
+                className="border-b border-slate-200 bg-slate-50/70 p-3 space-y-2.5 dark:border-white/10 dark:bg-white/[0.02]"
+              >
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={newFileName}
+                    onChange={(e) => setNewFileName(e.target.value)}
+                    placeholder="Filename (e.g., Sprint_Notes.md)"
+                    className="h-9 flex-1 min-w-[180px] rounded-md border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 rounded-md bg-amber-600 px-3.5 text-xs font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 cursor-pointer"
+                  >
+                    Create in {selectedFolder === 'All' ? 'Documents' : selectedFolder}
+                  </button>
+                </div>
+                <textarea
+                  rows={2}
+                  value={newFileContent}
+                  onChange={(e) => setNewFileContent(e.target.value)}
+                  placeholder="Optional text content..."
+                  className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+                />
+              </form>
+            )}
+
+            {filteredFiles.length === 0 ? (
+              <div className="px-4 py-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                  No files match this view
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Create a new file, clear your search filter, or switch directories.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-white/10 dark:text-slate-400">
+                      <th className="px-4 py-2.5 font-medium">Name</th>
+                      <th className="px-4 py-2.5 font-medium">Location</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Size</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-white/10">
+                    {filteredFiles.map((file) => {
+                      const isSelected = activeFile?.id === file.id;
+                      return (
+                        <tr
+                          key={file.id}
+                          onClick={() => setSelectedFileId(file.id)}
+                          className={`cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-amber-500/10'
+                              : 'hover:bg-slate-50 dark:hover:bg-white/[0.02]'
+                          }`}
+                        >
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {file.category === 'image' ? (
+                                <ImageIcon className="h-4 w-4 text-amber-500 shrink-0" />
+                              ) : (
+                                <FileText className="h-4 w-4 text-slate-400 shrink-0" />
+                              )}
+                              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {file.name}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            {file.folder}
+                            {file.subPath ? ` / ${file.subPath}` : ''}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {formatBytes(file.sizeBytes)}
+                          </td>
+                          <td
+                            className="px-4 py-2.5 text-right whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="inline-flex items-center gap-1.5">
+                              <select
+                                aria-label={`Move ${file.name} to folder`}
+                                value={file.folder}
+                                onChange={(e) => onMoveFile(file.id, e.target.value as FileFolder)}
+                                className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300 cursor-pointer"
+                              >
+                                {FOLDERS.filter((f) => f !== 'All').map((dest) => (
+                                  <option key={dest} value={dest}>
+                                    {dest}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteFile(file.id)}
+                                aria-label={`Delete ${file.name}`}
+                                className="rounded p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Selected File Inspector */}
+          {activeFile && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#12151C]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                    {activeFile.name}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {activeFile.folder}
+                    {activeFile.subPath ? ` / ${activeFile.subPath}` : ''} · {activeFile.category} ·{' '}
+                    <span className="font-mono tabular-nums">{formatBytes(activeFile.sizeBytes)}</span> · Modified{' '}
+                    <span className="font-mono tabular-nums">{activeFile.modifiedAt}</span>
+                  </p>
+                </div>
+              </div>
+
+              {activeFile.imageUrl ? (
+                <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-950 dark:border-white/10">
+                  <img
+                    src={activeFile.imageUrl}
+                    alt={activeFile.name}
+                    referrerPolicy="no-referrer"
+                    className="max-h-64 w-full object-cover"
+                  />
+                </div>
+              ) : (
+                <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-700 dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
+                  {activeFile.previewText || 'Binary asset — no text preview available.'}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,284 @@
+import { useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  Laptop,
+  Link2,
+  Play,
+  Smartphone,
+  Unplug,
+} from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
+
+export interface BridgePairingState {
+  pairId: string;
+  token: string;
+}
+
+export interface BridgeStatusInfo {
+  connected: boolean;
+  lastSeen?: string;
+  agentPlatform?: string;
+  agentHostname?: string;
+  pendingCount: number;
+  recentExecutions: Array<{ id: string; summary: string; ok: boolean; at: string }>;
+}
+
+export interface PhoneBridgeConfig {
+  iosShortcutEnabled: boolean;
+  iosShortcutName: string;
+  androidWebhookUrl: string;
+}
+
+interface DeviceBridgeCardProps {
+  pairing: BridgePairingState | null;
+  bridgeStatus: BridgeStatusInfo | null;
+  onGeneratePairing: () => Promise<void>;
+  onDisconnectPairing: () => Promise<void>;
+  phoneBridge: PhoneBridgeConfig;
+  onUpdatePhoneBridge: (patch: Partial<PhoneBridgeConfig>) => void;
+  onTestPhoneShortcut: () => void;
+}
+
+export function DeviceBridgeCard({
+  pairing,
+  bridgeStatus,
+  onGeneratePairing,
+  onDisconnectPairing,
+  phoneBridge,
+  onUpdatePhoneBridge,
+  onTestPhoneShortcut,
+}: DeviceBridgeCardProps) {
+  const [busy, setBusy] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const serverOrigin =
+    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+
+  const runCommand = pairing
+    ? `node tosh-pc-agent.mjs --server="${serverOrigin}" --pair="${pairing.pairId}" --token="${pairing.token}"`
+    : '';
+
+  const handlePair = async () => {
+    setBusy(true);
+    try {
+      await onGeneratePairing();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyCommand = async () => {
+    if (!runCommand) return;
+    await navigator.clipboard.writeText(runCommand);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 2000);
+  };
+
+  return (
+    <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-6 dark:border-white/10 dark:bg-[#12151C] md:col-span-2">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+            Native Device Bridge (Real PC & Phone Control)
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Pair a lightweight PC Companion Agent for real desktop control (even remotely from your phone), and enable Mobile PWA + Shortcuts / Tasker bridges on your phone.
+          </p>
+        </div>
+        <PWAInstallButton />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {/* PC Companion Agent */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3.5 dark:border-white/10 dark:bg-white/[0.02]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Laptop className="h-4 w-4 text-amber-500" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                PC Companion Agent
+              </h3>
+            </div>
+            <span
+              className={`font-mono text-[11px] font-medium ${
+                bridgeStatus?.connected
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : pairing
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {bridgeStatus?.connected
+                ? `Connected · ${bridgeStatus.agentHostname || bridgeStatus.agentPlatform || 'PC'}`
+                : pairing
+                ? 'Waiting for agent'
+                : 'Not paired'}
+            </span>
+          </div>
+
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            Executes real volume, brightness, dark mode, screen lock, app launch, and sandboxed folder organization on Windows, macOS, or Linux—even when commanded from your phone.
+          </p>
+
+          {!pairing ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handlePair()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors cursor-pointer"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              <span>{busy ? 'Generating Pair Token...' : 'Pair Real PC'}</span>
+            </button>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={`/api/bridge/agent.mjs?server=${encodeURIComponent(serverOrigin)}`}
+                  download="tosh-pc-agent.mjs"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>1. Download tosh-pc-agent.mjs</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCommand()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-transparent dark:text-slate-200 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                >
+                  {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedCmd ? 'Copied Command' : '2. Copy Run Command'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onDisconnectPairing()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-600 dark:border-white/15 dark:text-slate-400 dark:hover:text-red-400 transition-colors cursor-pointer"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                  <span>Unpair</span>
+                </button>
+              </div>
+
+              <div className="rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 break-all dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
+                {runCommand}
+              </div>
+
+              {bridgeStatus && bridgeStatus.recentExecutions.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Recent PC Agent Executions
+                  </p>
+                  {bridgeStatus.recentExecutions.slice(0, 3).map((ex) => (
+                    <div
+                      key={ex.id}
+                      className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300"
+                    >
+                      <span className="truncate">{ex.summary}</span>
+                      <span className={ex.ok ? 'text-emerald-500 font-mono' : 'text-amber-500 font-mono'}>
+                        {ex.ok ? 'OK' : 'WARN'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Phone Automation Bridge (iOS Shortcuts + Android Webhook) */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3.5 dark:border-white/10 dark:bg-white/[0.02]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Smartphone className="h-4 w-4 text-sky-500" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Phone Native Bridge (iOS & Android)
+              </h3>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              {phoneBridge.iosShortcutEnabled ? 'Shortcuts Active' : 'Standby'}
+            </span>
+          </div>
+
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            Mobile browsers sandbox device settings. Enable <strong>Apple Shortcuts</strong> (iPhone) or a <strong>Tasker / MacroDroid</strong> webhook (Android) so phone commands adjust real Brightness, Volume, Focus, Wi-Fi, and apps.
+          </p>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-3 dark:border-white/10 dark:bg-[#0B0D11]">
+            <div>
+              <p className="text-xs font-medium text-slate-900 dark:text-white">
+                iOS Apple Shortcuts Bridge
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Offers 1-tap <code className="font-mono">shortcuts://</code> launch on phone actions
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdatePhoneBridge({ iosShortcutEnabled: !phoneBridge.iosShortcutEnabled })
+              }
+              className={`min-h-[32px] rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
+                phoneBridge.iosShortcutEnabled
+                  ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
+                  : 'bg-slate-100 text-slate-700 dark:bg-white/[0.06] dark:text-slate-300'
+              }`}
+            >
+              {phoneBridge.iosShortcutEnabled ? 'Enabled' : 'Disabled'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="ios-shortcut-name"
+                className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                iOS Shortcut Name
+              </label>
+              <input
+                id="ios-shortcut-name"
+                type="text"
+                value={phoneBridge.iosShortcutName}
+                onChange={(e) => onUpdatePhoneBridge({ iosShortcutName: e.target.value })}
+                placeholder="TOSH-Action"
+                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="android-webhook-url"
+                className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Android Tasker / MacroDroid URL
+              </label>
+              <input
+                id="android-webhook-url"
+                type="url"
+                value={phoneBridge.androidWebhookUrl}
+                onChange={(e) => onUpdatePhoneBridge({ androidWebhookUrl: e.target.value })}
+                placeholder="https://trigger.macrodroid.com/..."
+                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              In Apple Shortcuts, create a Shortcut named <strong className="font-mono">{phoneBridge.iosShortcutName || 'TOSH-Action'}</strong> that reads <em>Shortcut Input</em> JSON.
+            </p>
+            <button
+              type="button"
+              onClick={onTestPhoneShortcut}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-transparent dark:text-slate-200 dark:hover:bg-white/5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Play className="h-3 w-3" />
+              <span>Test iOS Shortcut</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

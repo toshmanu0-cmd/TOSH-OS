@@ -1,0 +1,6 @@
+{
+  "name": "TOSH — Autonomous OS Operator",
+  "description": "Voice-driven AI system operator for PC and mobile with real-time screen vision, granular app authorization, settings control, and automated file organization.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

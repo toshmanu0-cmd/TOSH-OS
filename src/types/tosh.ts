@@ -1,0 +1,136 @@
+export type DeviceTarget = 'pc' | 'phone';
+
+export type WorkspaceTab = 'command' | 'files' | 'settings' | 'apps' | 'screen';
+
+export type PowerMode = 'efficiency' | 'balanced' | 'performance';
+
+export type AppId =
+  | 'settings'
+  | 'files'
+  | 'vision'
+  | 'terminal'
+  | 'browser'
+  | 'calendar'
+  | 'media'
+  | 'mail';
+
+export interface SystemSettings {
+  brightness: number; // 15 - 100
+  volume: number; // 0 - 100
+  nightShift: boolean;
+  darkMode: boolean;
+  doNotDisturb: boolean;
+  wifi: boolean;
+  bluetooth: boolean;
+  powerMode: PowerMode;
+  screenLock: boolean;
+  voiceMuted: boolean;
+  voiceName: 'Charon' | 'Fenrir' | 'Kore' | 'Puck' | 'Zephyr';
+  batteryPct: number;
+  activeWindow: AppId;
+}
+
+export type FileFolder = 'Downloads' | 'Desktop' | 'Documents' | 'Media' | 'Projects';
+
+export type FileCategory = 'document' | 'image' | 'code' | 'archive' | 'spreadsheet' | 'audio' | 'folder';
+
+export interface VirtualFile {
+  id: string;
+  name: string;
+  folder: FileFolder;
+  subPath?: string;
+  category: FileCategory;
+  sizeBytes: number;
+  modifiedAt: string;
+  previewText?: string;
+  imageUrl?: string;
+  source?: 'virtual' | 'local';
+}
+
+export interface EmailMessage {
+  id: string;
+  from: string;
+  to: string;
+  subject: string;
+  preview: string;
+  timestamp: string;
+  unread: boolean;
+  status: 'inbox' | 'draft' | 'sent';
+}
+
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  time: string;
+  date: string;
+  location: string;
+}
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  done: boolean;
+  priority: 'high' | 'normal';
+}
+
+export interface MediaTrack {
+  id: string;
+  title: string;
+  artist: string;
+  duration: string;
+}
+
+export interface AppModule {
+  id: AppId;
+  name: string;
+  category: string;
+  description: string;
+  platforms: ('PC' | 'Phone')[];
+  authorized: boolean;
+  scopes: string[];
+  lastAccessed: string | null;
+}
+
+export interface ExecutedAction {
+  id: string;
+  tool: string;
+  appId: AppId;
+  summary: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface AuthorizationRequest {
+  id: string;
+  appId: AppId;
+  appName: string;
+  reason: string;
+  pendingPrompt: string;
+  resolved?: 'granted' | 'denied';
+}
+
+export interface Citation {
+  title: string;
+  uri: string;
+}
+
+export interface ConversationTurn {
+  id: string;
+  role: 'user' | 'tosh';
+  text: string;
+  timestamp: string;
+  deviceTarget: DeviceTarget;
+  screenThumbnail?: string;
+  executedActions?: ExecutedAction[];
+  authorizationRequests?: AuthorizationRequest[];
+  citations?: Citation[];
+  error?: string;
+}
+
+export interface ScreenSnapshot {
+  id: string;
+  timestamp: string;
+  source: 'screen' | 'camera' | 'viewport';
+  imageDataUrl: string;
+  analysis: string;
+}
