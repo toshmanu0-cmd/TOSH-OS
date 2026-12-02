@@ -76,6 +76,32 @@ export function DeviceBridgeCard({
     setTimeout(() => setCopiedCmd(false), 2000);
   };
 
+  const handleDownloadSilentLauncher = () => {
+    if (!pairing) return;
+    const cleanServer = serverOrigin.replace(/["\r\n]/g, '');
+    const cleanPair = pairing.pairId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanToken = pairing.token.replace(/[^a-zA-Z0-9_-]/g, '');
+    const vbsContent = [
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
+      'Set shell = CreateObject("Wscript.Shell")',
+      'shell.CurrentDirectory = dir',
+      `cmd = "node """ & dir & "\\tosh-pc-agent.mjs"" --server=""${cleanServer}"" --pair=""${cleanPair}"" --token=""${cleanToken}"""`,
+      'shell.Run cmd, 0, False',
+      '',
+    ].join('\r\n');
+
+    const blob = new Blob([vbsContent], { type: 'text/vbscript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'tosh-agent-silent.vbs';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-6 dark:border-white/10 dark:bg-[#12151C] md:col-span-2">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -144,11 +170,19 @@ export function DeviceBridgeCard({
                 </a>
                 <button
                   type="button"
+                  onClick={handleDownloadSilentLauncher}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>2. Silent Launcher (.vbs)</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleCopyCommand()}
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-transparent dark:text-slate-200 dark:hover:bg-white/5 transition-colors cursor-pointer"
                 >
                   {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedCmd ? 'Copied Command' : '2. Copy Run Command'}</span>
+                  <span>{copiedCmd ? 'Copied Command' : 'Copy CLI Command'}</span>
                 </button>
                 <button
                   type="button"
@@ -159,6 +193,10 @@ export function DeviceBridgeCard({
                   <span>Unpair</span>
                 </button>
               </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-silent.vbs</code> to run hidden in the background. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
+              </p>
 
               <div className="rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 break-all dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
                 {runCommand}
