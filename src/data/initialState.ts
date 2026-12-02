@@ -1,8 +1,10 @@
 import {
   AppModule,
+  AutomationRoutine,
   CalendarEvent,
   EmailMessage,
   MediaTrack,
+  MemoryFact,
   NoteItem,
   SystemSettings,
   TaskItem,
@@ -26,6 +28,8 @@ export const INITIAL_SETTINGS: Record<'pc' | 'phone', SystemSettings> = {
     screenLock: false,
     voiceMuted: false,
     voiceName: 'Charon',
+    replyStyle: 'concise',
+    wakeWordEnabled: false,
     batteryPct: 94,
     activeWindow: 'terminal',
   },
@@ -41,6 +45,8 @@ export const INITIAL_SETTINGS: Record<'pc' | 'phone', SystemSettings> = {
     screenLock: false,
     voiceMuted: false,
     voiceName: 'Charon',
+    replyStyle: 'concise',
+    wakeWordEnabled: false,
     batteryPct: 78,
     activeWindow: 'calendar',
   },
@@ -336,5 +342,43 @@ export const INITIAL_NOTES: NoteItem[] = [
     title: 'Quick Reminders',
     content: '• Review TA-400 CNC tolerances\n• Sync PC Companion Agent startup shortcut',
     updatedAt: 'Today 09:30',
+  },
+];
+
+export const INITIAL_MEMORY: MemoryFact[] = [
+  {
+    id: 'mem-1',
+    key: 'Owner Name',
+    value: 'Manu',
+    category: 'fact',
+    updatedAt: 'Default',
+  },
+  {
+    id: 'mem-2',
+    key: 'Home City',
+    value: 'London',
+    category: 'location',
+    updatedAt: 'Default',
+  },
+];
+
+export const INITIAL_ROUTINES: AutomationRoutine[] = [
+  {
+    id: 'rt-1',
+    name: 'Deep Focus',
+    description: 'DND on, Dark mode, 75% brightness, start ambient music & 25m timer',
+    prompt: 'Enable Do Not Disturb, switch to dark mode, set brightness to 75%, play Orbital Focus, and start a 25 minute timer labeled Deep Focus.',
+  },
+  {
+    id: 'rt-2',
+    name: 'Wind Down',
+    description: 'Night Shift on, Dark mode, 35% brightness, pause media, 7:00 AM alarm',
+    prompt: 'Turn on Night Shift and dark mode, lower brightness to 35%, pause media playback, and set an alarm for 07:00 labeled Wake Up.',
+  },
+  {
+    id: 'rt-3',
+    name: 'Work Sweep',
+    description: 'Organize Downloads folder cleanly and scan permitted PC folders',
+    prompt: 'Scan my permitted folders and organize Downloads cleanly by file category.',
   },
 ];

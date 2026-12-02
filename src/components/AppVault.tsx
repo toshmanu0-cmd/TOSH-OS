@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import {
   CheckCircle2,
+  CheckSquare,
   Lock,
   Pause,
   Play,
+  Reply,
   ShieldCheck,
   SkipForward,
+  Sparkles,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import {
@@ -14,6 +17,7 @@ import {
   CalendarEvent,
   EmailMessage,
   MediaTrack,
+  NoteItem,
   TaskItem,
 } from '../types/tosh';
 
@@ -25,6 +29,7 @@ interface AppVaultProps {
   events: CalendarEvent[];
   tasks: TaskItem[];
   onToggleTask: (taskId: string) => void;
+  notes: NoteItem[];
   mediaTracks: MediaTrack[];
   activeTrackIndex: number;
   isMediaPlaying: boolean;
@@ -32,6 +37,9 @@ interface AppVaultProps {
   onNextTrack: () => void;
   terminalLines: string[];
   onRunTerminalCmd: (cmd: string) => void;
+  onAiAssistEmail?: (email: EmailMessage, mode: 'draft_reply' | 'extract_tasks') => Promise<void>;
+  onAiSummarizeInbox?: () => Promise<string | null>;
+  onAiAssistNotes?: (mode: 'summarize' | 'extract_tasks') => Promise<string | null>;
 }
 
 export function AppVault({
@@ -42,6 +50,7 @@ export function AppVault({
   events,
   tasks,
   onToggleTask,
+  notes,
   mediaTracks,
   activeTrackIndex,
   isMediaPlaying,
@@ -49,10 +58,15 @@ export function AppVault({
   onNextTrack,
   terminalLines,
   onRunTerminalCmd,
+  onAiAssistEmail,
+  onAiSummarizeInbox,
+  onAiAssistNotes,
 }: AppVaultProps) {
   const [filter, setFilter] = useState<'all' | 'authorized' | 'restricted'>('all');
-  const [inspectorTab, setInspectorTab] = useState<'mail' | 'calendar' | 'media' | 'terminal'>('mail');
+  const [inspectorTab, setInspectorTab] = useState<'mail' | 'calendar' | 'notes' | 'media' | 'terminal'>('mail');
   const [shellInput, setShellInput] = useState('');
+  const [aiBusyKey, setAiBusyKey] = useState<string | null>(null);
+  const [aiSummaryBox, setAiSummaryBox] = useState<string | null>(null);
 
   const filteredApps = apps.filter((a) => {
     if (filter === 'authorized') return a.authorized;
@@ -159,11 +173,12 @@ export function AppVault({
           <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
             Connected App State
           </h2>
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/[0.06]">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/[0.06]">
             {(
               [
                 { id: 'mail', label: 'Mail' },
                 { id: 'calendar', label: 'Calendar & Tasks' },
+                { id: 'notes', label: 'Notes' },
                 { id: 'media', label: 'Media' },
                 { id: 'terminal', label: 'Terminal' },
               ] as const
@@ -171,7 +186,10 @@ export function AppVault({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setInspectorTab(t.id)}
+                onClick={() => {
+                  setInspectorTab(t.id);
+                  setAiSummaryBox(null);
+                }}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer whitespace-nowrap ${
                   inspectorTab === t.id
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E232E] dark:text-white'
@@ -185,23 +203,50 @@ export function AppVault({
         </div>
 
         <div className="p-4">
+          {aiSummaryBox && (
+            <div className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3 text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap">
+              {aiSummaryBox}
+            </div>
+          )}
+
           {inspectorTab === 'mail' && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {emails.filter((m) => m.unread).length} unread · {emails.filter((m) => m.status === 'draft').length} drafts
                 </p>
-                <button
-                  type="button"
-                  onClick={onMarkAllEmailsRead}
-                  className="text-xs font-medium text-amber-700 hover:underline dark:text-amber-400 cursor-pointer"
-                >
-                  Mark all read
-                </button>
+                <div className="flex items-center gap-3">
+                  {onAiSummarizeInbox && (
+                    <button
+                      type="button"
+                      disabled={aiBusyKey === 'inbox-sum'}
+                      onClick={async () => {
+                        setAiBusyKey('inbox-sum');
+                        try {
+                          const res = await onAiSummarizeInbox();
+                          if (res) setAiSummaryBox(res);
+                        } finally {
+                          setAiBusyKey(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline disabled:opacity-50 dark:text-amber-400 cursor-pointer"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>{aiBusyKey === 'inbox-sum' ? 'Summarizing...' : 'AI Summarize Inbox'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onMarkAllEmailsRead}
+                    className="text-xs font-medium text-slate-600 hover:underline dark:text-slate-300 cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                </div>
               </div>
               <div className="divide-y divide-slate-200 dark:divide-white/10">
                 {emails.map((m) => (
-                  <div key={m.id} className="py-2.5 space-y-1">
+                  <div key={m.id} className="py-2.5 space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-900 dark:text-white truncate">
                         {m.subject}
@@ -214,6 +259,42 @@ export function AppVault({
                       {m.status === 'inbox' ? `From ${m.from}` : `To ${m.to}`}
                     </p>
                     <p className="text-xs text-slate-700 dark:text-slate-300">{m.preview}</p>
+                    {m.status === 'inbox' && onAiAssistEmail && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={aiBusyKey !== null}
+                          onClick={async () => {
+                            setAiBusyKey(`reply-${m.id}`);
+                            try {
+                              await onAiAssistEmail(m, 'draft_reply');
+                            } finally {
+                              setAiBusyKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/[0.05] cursor-pointer"
+                        >
+                          <Reply className="h-3 w-3" />
+                          <span>{aiBusyKey === `reply-${m.id}` ? 'Drafting...' : 'AI Draft Reply'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={aiBusyKey !== null}
+                          onClick={async () => {
+                            setAiBusyKey(`tasks-${m.id}`);
+                            try {
+                              await onAiAssistEmail(m, 'extract_tasks');
+                            } finally {
+                              setAiBusyKey(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/[0.05] cursor-pointer"
+                        >
+                          <CheckSquare className="h-3 w-3" />
+                          <span>{aiBusyKey === `tasks-${m.id}` ? 'Extracting...' : 'AI Extract Tasks'}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -270,6 +351,74 @@ export function AppVault({
             </div>
           )}
 
+          {inspectorTab === 'notes' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {notes.length} saved notes & lists
+                </p>
+                {onAiAssistNotes && notes.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={aiBusyKey !== null}
+                      onClick={async () => {
+                        setAiBusyKey('notes-sum');
+                        try {
+                          const res = await onAiAssistNotes('summarize');
+                          if (res) setAiSummaryBox(res);
+                        } finally {
+                          setAiBusyKey(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 cursor-pointer"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                      <span>{aiBusyKey === 'notes-sum' ? 'Summarizing...' : 'AI Summarize'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiBusyKey !== null}
+                      onClick={async () => {
+                        setAiBusyKey('notes-tasks');
+                        try {
+                          const res = await onAiAssistNotes('extract_tasks');
+                          if (res) setAiSummaryBox(res);
+                        } finally {
+                          setAiBusyKey(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 cursor-pointer"
+                    >
+                      <CheckSquare className="h-3.5 w-3.5" />
+                      <span>{aiBusyKey === 'notes-tasks' ? 'Extracting...' : 'Extract to Tasks'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {notes.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No notes yet. Ask TOSH to create a note or shopping list.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-white/10">
+                  {notes.map((n) => (
+                    <div key={n.id} className="py-2.5 space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">{n.title}</span>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {n.updatedAt}
+                        </span>
+                      </div>
+                      <p className="whitespace-pre-wrap text-slate-700 dark:text-slate-300">{n.content}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {inspectorTab === 'media' && activeTrack && (
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
@@ -305,7 +454,7 @@ export function AppVault({
             <div className="space-y-3">
               <div className="rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-200 space-y-1 max-h-48 overflow-y-auto dark:border-white/10">
                 {terminalLines.map((line, i) => (
-                  <div key={i}>{line}</div>
+                  <div key={i} className="whitespace-pre-wrap break-words">{line}</div>
                 ))}
               </div>
               <form
@@ -323,7 +472,7 @@ export function AppVault({
                     type="text"
                     value={shellInput}
                     onChange={(e) => setShellInput(e.target.value)}
-                    placeholder="Run shell command (e.g., df -h, ls, status)..."
+                    placeholder="Run shell command (e.g., ls, status, sysinfo, weather Tokyo)..."
                     className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 font-mono text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
                   />
                 </div>

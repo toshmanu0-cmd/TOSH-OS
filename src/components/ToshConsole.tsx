@@ -8,11 +8,13 @@ import {
   MessageSquare,
   Mic,
   Phone,
+  Radio,
   RotateCcw,
   Send,
   ShieldAlert,
   Smartphone,
   Square,
+  Sun,
   Volume2,
   VolumeX,
   X,
@@ -31,6 +33,9 @@ interface ToshConsoleProps {
   amplitude: number;
   voiceMuted: boolean;
   onToggleMute: () => void;
+  wakeWordEnabled: boolean;
+  onToggleWakeWord: () => void;
+  onRequestDailyBriefing: () => void;
   deviceTarget: DeviceTarget;
   onChangeDevice: (target: DeviceTarget) => void;
   turns: ConversationTurn[];
@@ -48,9 +53,9 @@ interface ToshConsoleProps {
 }
 
 const STARTER_COMMANDS = [
-  'Set a 5 minute timer for coffee and check weather in London',
+  'Set a 5 minute timer for coffee and check weather at home',
+  'Remember that my favorite workspace brightness is 85%',
   'Organize my Downloads folder by file category',
-  'Read my Launch_Checklist.txt file and summarize',
   'Directions to the nearest coffee shop',
 ];
 
@@ -66,6 +71,9 @@ export function ToshConsole({
   amplitude,
   voiceMuted,
   onToggleMute,
+  wakeWordEnabled,
+  onToggleWakeWord,
+  onRequestDailyBriefing,
   deviceTarget,
   onChangeDevice,
   turns,
@@ -151,9 +159,18 @@ export function ToshConsole({
                 Direct your workstation or phone
               </p>
               <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Speak naturally or type multi-step requests. TOSH adjusts OS settings, organizes files, inspects your screen, and respects app permissions.
+                Speak naturally or type multi-step requests. TOSH adjusts OS settings, remembers preferences, runs routines, inspects screens, and organizes permitted files.
               </p>
             </div>
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={onRequestDailyBriefing}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-amber-600 px-3.5 py-2.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors cursor-pointer"
+            >
+              <Sun className="h-3.5 w-3.5" />
+              <span>Generate AI Daily Briefing</span>
+            </button>
             <div className="space-y-2">
               <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
                 Quick commands
@@ -356,6 +373,23 @@ export function ToshConsole({
                   </div>
                 </div>
               )}
+
+              {/* Contextual Follow-up Suggestions */}
+              {turn.role === 'tosh' && turn.suggestions && turn.suggestions.length > 0 && idx === turns.length - 1 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {turn.suggestions.map((sug) => (
+                    <button
+                      key={sug}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => onSubmitCommand(sug)}
+                      className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-amber-500/50 hover:bg-amber-50/60 disabled:opacity-40 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300 dark:hover:border-amber-500/40 cursor-pointer transition-colors"
+                    >
+                      {sug}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             );
           })
@@ -434,14 +468,30 @@ export function ToshConsole({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onAttachScreenFrame}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Camera className="h-3.5 w-3.5" />
-            <span>Capture Screen</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleWakeWord}
+              title="Enable hands-free Hey TOSH wake word detection"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                wakeWordEnabled
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                  : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:text-slate-400 dark:hover:bg-white/5'
+              }`}
+            >
+              <Radio className="h-3 w-3" />
+              <span>{wakeWordEnabled ? 'Hey TOSH On' : 'Wake Word'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onAttachScreenFrame}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              <span>Screen</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-2">

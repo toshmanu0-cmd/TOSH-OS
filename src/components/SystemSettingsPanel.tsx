@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { RotateCcw, Volume2 } from 'lucide-react';
-import { DeviceTarget, PowerMode, SystemSettings } from '../types/tosh';
+import { Brain, Plus, RotateCcw, Trash2, Volume2 } from 'lucide-react';
+import { DeviceTarget, MemoryFact, PowerMode, SystemSettings } from '../types/tosh';
 import {
   BridgePairingState,
   BridgeStatusInfo,
@@ -22,6 +22,9 @@ interface SystemSettingsPanelProps {
   phoneBridge: PhoneBridgeConfig;
   onUpdatePhoneBridge: (patch: Partial<PhoneBridgeConfig>) => void;
   onTestPhoneShortcut: () => void;
+  memoryFacts: MemoryFact[];
+  onAddMemory: (key: string, value: string, category: MemoryFact['category']) => void;
+  onRemoveMemory: (id: string) => void;
 }
 
 const VOICES: SystemSettings['voiceName'][] = ['Charon', 'Fenrir', 'Kore', 'Puck', 'Zephyr'];
@@ -41,8 +44,14 @@ export function SystemSettingsPanel({
   phoneBridge,
   onUpdatePhoneBridge,
   onTestPhoneShortcut,
+  memoryFacts,
+  onAddMemory,
+  onRemoveMemory,
 }: SystemSettingsPanelProps) {
   const [testingVoice, setTestingVoice] = useState(false);
+  const [memKey, setMemKey] = useState('');
+  const [memVal, setMemVal] = useState('');
+  const [memCat, setMemCat] = useState<MemoryFact['category']>('preference');
 
   const handleVoiceTest = async () => {
     setTestingVoice(true);
@@ -397,6 +406,124 @@ export function SystemSettingsPanel({
           onUpdatePhoneBridge={onUpdatePhoneBridge}
           onTestPhoneShortcut={onTestPhoneShortcut}
         />
+
+        {/* TOSH Personal Memory & Intelligence */}
+        <section className="md:col-span-2 rounded-xl border border-slate-200 bg-white p-5 space-y-4 dark:border-white/10 dark:bg-[#12151C]">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <Brain className="h-4 w-4 text-amber-500 shrink-0" />
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  TOSH Intelligence & Personal Memory
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Facts, contacts, and preferences TOSH remembers across sessions.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/[0.06]">
+                {(['concise', 'detailed'] as const).map((style) => (
+                  <button
+                    key={style}
+                    type="button"
+                    onClick={() => onUpdateSettings({ replyStyle: style })}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize cursor-pointer ${
+                      (settings.replyStyle || 'concise') === style
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E232E] dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {style} Replies
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ wakeWordEnabled: !settings.wakeWordEnabled })}
+                className={`min-h-[34px] rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
+                  settings.wakeWordEnabled
+                    ? 'bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/40'
+                    : 'bg-slate-100 text-slate-700 dark:bg-white/[0.06] dark:text-slate-300'
+                }`}
+              >
+                {settings.wakeWordEnabled ? 'Hey TOSH Wake Word: On' : 'Hey TOSH Wake Word: Off'}
+              </button>
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!memKey.trim() || !memVal.trim()) return;
+              onAddMemory(memKey.trim(), memVal.trim(), memCat);
+              setMemKey('');
+              setMemVal('');
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={memKey}
+              onChange={(e) => setMemKey(e.target.value)}
+              placeholder="Label (e.g. Home City, Sarah Phone)"
+              className="h-9 flex-1 min-w-[160px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+            />
+            <input
+              type="text"
+              value={memVal}
+              onChange={(e) => setMemVal(e.target.value)}
+              placeholder="Value (e.g. Nairobi, +15550199)"
+              className="h-9 flex-1 min-w-[180px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+            />
+            <select
+              value={memCat}
+              onChange={(e) => setMemCat(e.target.value as MemoryFact['category'])}
+              className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 dark:border-white/10 dark:bg-[#0B0D11] dark:text-white cursor-pointer"
+            >
+              <option value="preference">Preference</option>
+              <option value="location">Location</option>
+              <option value="contact">Contact</option>
+              <option value="fact">Fact</option>
+            </select>
+            <button
+              type="submit"
+              disabled={!memKey.trim() || !memVal.trim()}
+              className="inline-flex h-9 items-center gap-1 rounded-lg bg-amber-600 px-3 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-40 dark:bg-amber-500 dark:text-slate-950 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Save Memory</span>
+            </button>
+          </form>
+
+          {memoryFacts.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              No personal memory saved yet. Tell TOSH &ldquo;Remember my home city is Tokyo&rdquo; or add one above.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 dark:divide-white/10 dark:border-white/10">
+              {memoryFacts.map((mem) => (
+                <div key={mem.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-slate-900 dark:text-white">{mem.key}: </span>
+                    <span className="text-slate-700 dark:text-slate-300">{mem.value}</span>
+                    <span className="ml-2 text-[11px] text-slate-400 capitalize">· {mem.category}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveMemory(mem.id)}
+                    aria-label={`Delete memory ${mem.key}`}
+                    className="rounded p-1 text-slate-400 hover:text-red-500 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

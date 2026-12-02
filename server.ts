@@ -860,6 +860,151 @@ async function evaluateCalculateOrConvert(expression: string): Promise<{ summary
   return { summary: `Calculated "${raw}"`, resultText: raw };
 }
 
+async function fetchLiveWebFact(
+  query: string
+): Promise<{ text: string; citations: Array<{ title: string; uri: string }> }> {
+  const citations: Array<{ title: string; uri: string }> = [];
+  const snippets: string[] = [];
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const ddgResp = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+      { signal: ctrl.signal }
+    );
+    if (ddgResp.ok) {
+      const ddg = (await ddgResp.json()) as {
+        AbstractText?: string;
+        AbstractURL?: string;
+        Heading?: string;
+        Answer?: string;
+      };
+      if (ddg.Answer) snippets.push(ddg.Answer);
+      if (ddg.AbstractText) {
+        snippets.push(ddg.AbstractText);
+        if (ddg.AbstractURL && sanitizeSafeUrl(ddg.AbstractURL)) {
+          citations.push({ title: ddg.Heading || query, uri: ddg.AbstractURL });
+        }
+      }
+    }
+  } catch {
+    // Continue to Wikipedia / LLM fallback
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (snippets.length === 0) {
+    const wikiCtrl = new AbortController();
+    const wikiTimer = setTimeout(() => wikiCtrl.abort(), 4500);
+    try {
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        query
+      )}&srlimit=2&format=json&origin=*`;
+      const sResp = await fetch(searchUrl, { signal: wikiCtrl.signal });
+      if (sResp.ok) {
+        const sData = (await sResp.json()) as {
+          query?: { search?: Array<{ title: string; snippet?: string }> };
+        };
+        const first = sData.query?.search?.[0];
+        if (first?.title) {
+          const sumResp = await fetch(
+            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(first.title)}`,
+            { signal: wikiCtrl.signal }
+          );
+          if (sumResp.ok) {
+            const sumData = (await sumResp.json()) as {
+              title?: string;
+              extract?: string;
+              content_urls?: { desktop?: { page?: string } };
+            };
+            if (sumData.extract) snippets.push(sumData.extract.slice(0, 600));
+            const pageUrl = sumData.content_urls?.desktop?.page;
+            if (pageUrl && sanitizeSafeUrl(pageUrl)) {
+              citations.push({ title: sumData.title || first.title, uri: pageUrl });
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore Wikipedia timeout
+    } finally {
+      clearTimeout(wikiTimer);
+    }
+  }
+
+  return { text: snippets.join(' ').trim(), citations };
+}
+
+function buildContextualSuggestions(
+  executedActions: Array<{ tool: string; payload: Record<string, unknown> }>,
+  prompt: string
+): string[] {
+  const tools = new Set(executedActions.map((a) => a.tool));
+  const out: string[] = [];
+  if (tools.has('get_weather')) {
+    out.push('Give me my daily briefing', 'Set a 15 minute walk timer');
+  } else if (tools.has('manage_timer_alarm')) {
+    out.push('Check active timers', 'Cancel timer');
+  } else if (tools.has('organize_files')) {
+    out.push('Scan my permitted PC folders', 'Create a summary note from my files');
+  } else if (tools.has('manage_notes')) {
+    out.push('List my personal notes', 'Give me my daily briefing');
+  } else if (tools.has('manage_memory')) {
+    out.push('What do you remember about me?', 'Check weather at home');
+  } else if (tools.has('update_system_setting')) {
+    out.push('Run Deep Focus routine', 'Show device status in terminal');
+  } else if (prompt.toLowerCase().includes('briefing')) {
+    out.push('Mark all emails read', 'Start Deep Focus routine');
+  } else {
+    out.push('Give me my daily briefing', 'Check weather', 'Organize my Downloads');
+  }
+  return out.slice(0, 3);
+}
+
+async function generateTextWithAnyProvider(
+  systemInstruction: string,
+  prompt: string
+): Promise<{ text: string; modelUsed: string }> {
+  const nvidiaKey = getNvidiaApiKey();
+  const groqKey = getGroqApiKey();
+
+  if (nvidiaKey) {
+    try {
+      const res = await generateWithNvidia({
+        nvidiaKey,
+        systemInstruction,
+        history: [],
+        prompt,
+        includeTools: false,
+      });
+      if (res.text) return { text: res.text, modelUsed: res.modelUsed };
+    } catch {
+      // Fall through to Groq / Gemini
+    }
+  }
+  if (groqKey) {
+    try {
+      const res = await generateWithGroq({
+        groqKey,
+        systemInstruction,
+        history: [],
+        prompt,
+        includeTools: false,
+      });
+      if (res.text) return { text: res.text, modelUsed: res.modelUsed };
+    } catch {
+      // Fall through to Gemini
+    }
+  }
+  const ai = getAiClient();
+  const { response, modelUsed } = await generateWithFallback(ai, {
+    contents: prompt,
+    systemInstruction,
+  });
+  return { text: (response.text || '').trim(), modelUsed };
+}
+
 const TOSH_TOOLS: FunctionDeclaration[] = [
   {
     name: 'update_system_setting',
@@ -1104,6 +1249,60 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'manage_memory',
+    description:
+      'Store or remove personal user memory (home city, preferred units, contacts/numbers, nicknames, personal preferences) so TOSH remembers them across conversations.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "remember", "forget", "list".',
+        },
+        key: {
+          type: Type.STRING,
+          description: 'Short label for the memory (e.g., "Home City", "Sarah Phone", "Preferred Units").',
+        },
+        value: {
+          type: Type.STRING,
+          description: 'The fact or value to remember.',
+        },
+        category: {
+          type: Type.STRING,
+          description: 'Category: "preference", "contact", "location", or "fact".',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'manage_routines',
+    description:
+      'Create a reusable multi-step automation routine or run an existing saved routine by name (e.g. "Deep Focus", "Wind Down").',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "create_routine", "run_routine".',
+        },
+        name: {
+          type: Type.STRING,
+          description: 'Routine name (e.g. "Morning Start").',
+        },
+        description: {
+          type: Type.STRING,
+          description: 'Brief 1-line summary of what the routine does.',
+        },
+        prompt: {
+          type: Type.STRING,
+          description: 'Multi-step TOSH command prompt executed when the routine triggers.',
+        },
+      },
+      required: ['action', 'name'],
+    },
+  },
+  {
     name: 'request_app_authorization',
     description:
       'Call this if the user wants to perform an operation on an app that is currently NOT authorized (authorized: false).',
@@ -1148,6 +1347,8 @@ interface CommandRequestBody {
   }>;
   apps?: AppPayloadItem[];
   appContext?: Record<string, unknown>;
+  userMemory?: Array<{ key: string; value: string; category: string }>;
+  replyStyle?: 'concise' | 'detailed';
   screenFrame?: string;
 }
 
@@ -1199,23 +1400,27 @@ async function startServer() {
           }))
         : [];
 
+      const userMemory = Array.isArray(body.userMemory) ? body.userMemory.slice(0, 30) : [];
+      const replyStyle = body.replyStyle === 'detailed' ? 'detailed' : 'concise';
+
       const systemInstruction = [
-        'You are TOSH, an intelligent, calm, precision-engineered personal OS operator and Siri-grade personal assistant managing the user’s PC and Phone in real time.',
-        'Style: concise, direct, warm-professional, zero theatrical fluff or sci-fi clichés. Speak like a hyper-capable chief of staff operating real hardware and software.',
+        'You are TOSH (never refer to yourself as Siri), a calm, hyper-capable, precision-engineered personal AI OS operator and voice assistant managing the user’s PC and Phone in real time.',
+        'Style: direct, warm-professional, intelligent, zero sci-fi clichés. Act like an executive chief of staff with full Siri-grade personal intelligence.',
         `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
+        `User Personal Memory (use automatically for names, home city weather, phone numbers, preferences): ${JSON.stringify(userMemory)}`,
         `App Authorization Matrix: ${JSON.stringify(apps.map((a) => ({ id: a.id, name: a.name, authorized: a.authorized })))}`,
         filesAuthorized
           ? `Permitted Files (${visibleFiles.length} items, including mounted local & synced PC files): ${JSON.stringify(visibleFiles)}`
           : 'Files access is currently RESTRICTED (authorized: false). Call request_app_authorization("files", ...) if the user asks to inspect/modify files.',
-        `Live App Context (emails, events, tasks, notes, timers, media): ${JSON.stringify(body.appContext || {})}`,
+        `Live App Context (emails, events, tasks, notes, timers, media, saved routines): ${JSON.stringify(body.appContext || {})}`,
         'RULES:',
-        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/organize files, control apps (mail, calendar, tasks, media, terminal), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
+        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/organize files, control apps (mail, calendar, tasks, media, terminal), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
         '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` and clearly tell the user you paused pending their authorization.',
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
         '4. When the user asks about the contents of one of their permitted files, use the `previewText` already in context or call `organize_files` with `action: "read_file"`.',
         '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
-        '6. Keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result).',
+        `6. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
       ].join('\n');
 
       const executedActions: Array<{
@@ -1360,6 +1565,8 @@ async function startServer() {
           else if (callName === 'get_weather') requiredAppId = 'browser';
           else if (callName === 'calculate_or_convert') requiredAppId = 'settings';
           else if (callName === 'launch_shortcut_action') requiredAppId = 'browser';
+          else if (callName === 'manage_memory') requiredAppId = 'settings';
+          else if (callName === 'manage_routines') requiredAppId = 'settings';
           else if (callName === 'control_app') requiredAppId = String(args.appId || 'terminal');
           else if (callName === 'request_app_authorization') {
             const reqAppId = String(args.appId || 'mail');
@@ -1518,35 +1725,51 @@ async function startServer() {
                 // Fall back to Groq concise answer if Gemini search grounding is unavailable
               }
             }
-            if (!researched && nvidiaKey) {
-              try {
-                const fallbackResearch = await generateWithNvidia({
-                  nvidiaKey,
-                  systemInstruction:
-                    'Provide a concise, accurate factual briefing answering the user query in 2-4 sentences.',
-                  history: [],
-                  prompt: query,
-                  includeTools: false,
-                });
-                if (fallbackResearch.text) {
-                  webSummaries.push(fallbackResearch.text);
-                  researched = true;
-                }
-              } catch {
-                // Fall back to Groq if available
+            if (!researched) {
+              const liveFact = await fetchLiveWebFact(query);
+              if (liveFact.citations.length > 0) {
+                for (const c of liveFact.citations) citations.push(c);
               }
-            }
-            if (!researched && groqKey) {
-              const fallbackResearch = await generateWithGroq({
-                groqKey,
-                systemInstruction:
-                  'Provide a concise, accurate factual briefing answering the user query in 2-4 sentences.',
-                history: [],
-                prompt: query,
-                includeTools: false,
-              });
-              if (fallbackResearch.text) {
-                webSummaries.push(fallbackResearch.text);
+              if (nvidiaKey || groqKey) {
+                const groundingContext = liveFact.text
+                  ? `\n\nLive web reference:\n${liveFact.text}`
+                  : '';
+                const synthesisPrompt = `${query}${groundingContext}`;
+                try {
+                  if (nvidiaKey) {
+                    const fallbackResearch = await generateWithNvidia({
+                      nvidiaKey,
+                      systemInstruction:
+                        'Provide a concise, accurate factual briefing answering the user query in 2-4 sentences. Ground your answer in any live web reference provided.',
+                      history: [],
+                      prompt: synthesisPrompt,
+                      includeTools: false,
+                    });
+                    if (fallbackResearch.text) {
+                      webSummaries.push(fallbackResearch.text);
+                      researched = true;
+                    }
+                  }
+                } catch {
+                  // Fall back to Groq if available
+                }
+                if (!researched && groqKey) {
+                  const fallbackResearch = await generateWithGroq({
+                    groqKey,
+                    systemInstruction:
+                      'Provide a concise, accurate factual briefing answering the user query in 2-4 sentences. Ground your answer in any live web reference provided.',
+                    history: [],
+                    prompt: synthesisPrompt,
+                    includeTools: false,
+                  });
+                  if (fallbackResearch.text) {
+                    webSummaries.push(fallbackResearch.text);
+                    researched = true;
+                  }
+                }
+              }
+              if (!researched && liveFact.text) {
+                webSummaries.push(liveFact.text);
               }
             }
             executedActions.push({
@@ -1629,6 +1852,21 @@ async function startServer() {
                 : act === 'delete_note'
                 ? `Deleted note`
                 : 'Listed personal notes';
+          } else if (callName === 'manage_memory') {
+            const act = String(args.action || 'remember');
+            if (act === 'remember') {
+              summary = `Remembered ${String(args.key || 'preference')}: ${String(args.value || '')}`;
+            } else if (act === 'forget') {
+              summary = `Removed memory "${String(args.key || '')}"`;
+            } else {
+              summary = 'Reviewed personal memory';
+            }
+          } else if (callName === 'manage_routines') {
+            const act = String(args.action || 'run_routine');
+            summary =
+              act === 'create_routine'
+                ? `Created routine "${String(args.name || 'Custom Routine')}"`
+                : `Triggered routine "${String(args.name || 'Routine')}"`;
           } else if (callName === 'control_app') {
             summary = `${appInfo?.name || requiredAppId}: ${String(args.command)}`;
           }
@@ -1658,6 +1896,7 @@ async function startServer() {
         authorizationRequests,
         citations: citations.slice(0, 5),
         actionLinks,
+        suggestions: buildContextualSuggestions(executedActions, prompt),
         modelUsed,
       });
     } catch (err) {
@@ -1778,6 +2017,213 @@ async function startServer() {
       res.json({ audioBase64: base64Audio, mimeType: 'audio/wav' });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Speech synthesis failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/tosh/briefing', async (req, res) => {
+    try {
+      const body = req.body as {
+        city?: string;
+        ownerName?: string;
+        unreadEmails?: Array<{ from: string; subject: string; preview: string }>;
+        events?: Array<{ title: string; time: string; location: string }>;
+        openTasks?: Array<{ title: string; priority?: string }>;
+        notes?: Array<{ title: string; content: string }>;
+        userMemory?: Array<{ key: string; value: string }>;
+      };
+
+      const cityFromMemory = (body.userMemory || []).find((m) =>
+        /city|location|home/i.test(m.key)
+      )?.value;
+      const city = (body.city || cityFromMemory || 'London').trim();
+      const ownerFromMemory = (body.userMemory || []).find((m) =>
+        /name|call me/i.test(m.key)
+      )?.value;
+      const owner = (body.ownerName || ownerFromMemory || 'there').trim();
+
+      let weatherSummary = 'Weather data unavailable';
+      try {
+        const wx = await fetchLiveWeather(city);
+        weatherSummary = wx.report;
+      } catch {
+        // Weather optional
+      }
+
+      const unread = Array.isArray(body.unreadEmails) ? body.unreadEmails : [];
+      const events = Array.isArray(body.events) ? body.events : [];
+      const openTasks = Array.isArray(body.openTasks) ? body.openTasks : [];
+      const notes = Array.isArray(body.notes) ? body.notes : [];
+
+      const systemInstruction = [
+        'You are TOSH, a calm personal AI chief of staff generating a crisp executive daily briefing.',
+        'Return strictly valid JSON (no markdown fences) with keys:',
+        '- "headline": short 4-8 word greeting + focus headline',
+        '- "spokenSummary": 3-4 natural spoken sentences covering weather, top schedule/emails, and priority tasks (never mention Siri).',
+        '- "priorities": array of 2-4 crisp bullet strings.',
+      ].join('\n');
+
+      const prompt = JSON.stringify({
+        owner,
+        localTime: new Date().toLocaleString(),
+        weatherSummary,
+        unreadEmails: unread.slice(0, 5),
+        upcomingEvents: events.slice(0, 5),
+        openTasks: openTasks.slice(0, 6),
+        notes: notes.slice(0, 3),
+      });
+
+      const { text, modelUsed } = await generateTextWithAnyProvider(systemInstruction, prompt);
+      const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+      let parsed: { headline?: string; spokenSummary?: string; priorities?: string[] } = {};
+      try {
+        parsed = JSON.parse(cleaned) as typeof parsed;
+      } catch {
+        parsed = {
+          headline: `Daily Briefing for ${owner}`,
+          spokenSummary: text || `${weatherSummary}. You have ${unread.length} unread emails and ${openTasks.length} open tasks.`,
+          priorities: openTasks.slice(0, 3).map((t) => t.title),
+        };
+      }
+
+      res.json({
+        headline: parsed.headline || `Daily Briefing · ${city}`,
+        spokenSummary: parsed.spokenSummary || weatherSummary,
+        weatherSummary,
+        priorities: Array.isArray(parsed.priorities) ? parsed.priorities.slice(0, 4) : [],
+        generatedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        modelUsed,
+      });
+    } catch (err) {
+      const message = extractReadableError(err) || 'Failed to generate daily briefing.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/tosh/ai-assist', async (req, res) => {
+    try {
+      const body = req.body as {
+        mode: 'summarize' | 'extract_tasks' | 'draft_reply' | 'rewrite';
+        title?: string;
+        sender?: string;
+        content: string;
+        instruction?: string;
+      };
+
+      const content = (body.content || '').trim();
+      if (!content) {
+        res.status(400).json({ error: 'Content is required for AI assist.' });
+        return;
+      }
+
+      const mode = body.mode || 'summarize';
+      if (mode === 'extract_tasks') {
+        const systemInstruction = [
+          'Extract concrete, actionable to-do items from the provided text.',
+          'Return strictly valid JSON (no markdown fences) with:',
+          '- "summary": 1-sentence overview',
+          '- "tasks": array of 1 to 5 concise action item strings.',
+        ].join('\n');
+        const { text, modelUsed } = await generateTextWithAnyProvider(
+          systemInstruction,
+          `Title: ${body.title || 'Item'}\n\n${content.slice(0, 6000)}`
+        );
+        const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+        let parsed: { summary?: string; tasks?: string[] } = {};
+        try {
+          parsed = JSON.parse(cleaned) as typeof parsed;
+        } catch {
+          parsed = {
+            summary: text,
+            tasks: text
+              .split('\n')
+              .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+              .filter(Boolean)
+              .slice(0, 4),
+          };
+        }
+        res.json({
+          resultText: parsed.summary || 'Extracted action items.',
+          extractedTasks: Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, 5) : [],
+          modelUsed,
+        });
+        return;
+      }
+
+      if (mode === 'draft_reply') {
+        const systemInstruction =
+          'Draft a concise, polite, ready-to-send email reply for the user. Return strictly valid JSON with "subject" and "replyBody".';
+        const { text, modelUsed } = await generateTextWithAnyProvider(
+          systemInstruction,
+          `From: ${body.sender || 'Sender'}\nSubject: ${body.title || 'Email'}\nMessage: ${content.slice(0, 4000)}\nInstruction: ${body.instruction || 'Confirm receipt and reply clearly.'}`
+        );
+        const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+        let parsed: { subject?: string; replyBody?: string } = {};
+        try {
+          parsed = JSON.parse(cleaned) as typeof parsed;
+        } catch {
+          parsed = {
+            subject: `Re: ${body.title || 'Follow-up'}`,
+            replyBody: text,
+          };
+        }
+        res.json({
+          subject: parsed.subject || `Re: ${body.title || 'Follow-up'}`,
+          resultText: parsed.replyBody || text,
+          modelUsed,
+        });
+        return;
+      }
+
+      const systemInstruction =
+        mode === 'rewrite'
+          ? 'Polish and improve clarity of the provided text cleanly. Return only the improved text.'
+          : 'Summarize the key takeaways from the provided document or notes in 2-4 crisp sentences or bullets.';
+      const { text, modelUsed } = await generateTextWithAnyProvider(
+        systemInstruction,
+        `Title: ${body.title || 'Document'}\n\n${content.slice(0, 6000)}`
+      );
+      res.json({ resultText: text, modelUsed });
+    } catch (err) {
+      const message = extractReadableError(err) || 'AI assist failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/tosh/routine-builder', async (req, res) => {
+    try {
+      const goal = String(req.body?.goal || '').trim();
+      if (!goal) {
+        res.status(400).json({ error: 'Describe what you want the routine to do.' });
+        return;
+      }
+      const systemInstruction = [
+        'Turn the user request into a reusable multi-step TOSH automation routine.',
+        'Return strictly valid JSON (no markdown fences) with:',
+        '- "name": short 2-3 word title (e.g. "Morning Boost")',
+        '- "description": crisp 1-line summary (under 75 chars)',
+        '- "prompt": clear multi-step natural-language command string that TOSH can execute cleanly.',
+      ].join('\n');
+      const { text, modelUsed } = await generateTextWithAnyProvider(systemInstruction, goal);
+      const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+      let parsed: { name?: string; description?: string; prompt?: string } = {};
+      try {
+        parsed = JSON.parse(cleaned) as typeof parsed;
+      } catch {
+        parsed = {
+          name: goal.split(/\s+/).slice(0, 3).join(' '),
+          description: goal.slice(0, 72),
+          prompt: goal,
+        };
+      }
+      res.json({
+        name: parsed.name || 'Custom Routine',
+        description: parsed.description || goal.slice(0, 75),
+        prompt: parsed.prompt || goal,
+        modelUsed,
+      });
+    } catch (err) {
+      const message = extractReadableError(err) || 'Failed to build routine.';
       res.status(500).json({ error: message });
     }
   });

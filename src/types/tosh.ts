@@ -27,6 +27,8 @@ export interface SystemSettings {
   screenLock: boolean;
   voiceMuted: boolean;
   voiceName: 'Charon' | 'Fenrir' | 'Kore' | 'Puck' | 'Zephyr';
+  replyStyle?: 'concise' | 'detailed';
+  wakeWordEnabled?: boolean;
   batteryPct: number;
   activeWindow: AppId;
 }
@@ -81,6 +83,30 @@ export interface NoteItem {
   title: string;
   content: string;
   updatedAt: string;
+}
+
+export interface MemoryFact {
+  id: string;
+  key: string;
+  value: string;
+  category: 'preference' | 'contact' | 'location' | 'fact';
+  updatedAt: string;
+}
+
+export interface AutomationRoutine {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+}
+
+export interface DailyBriefingData {
+  headline: string;
+  spokenSummary: string;
+  weatherSummary: string;
+  priorities: string[];
+  generatedAt: string;
+  modelUsed?: string;
 }
 
 export interface TimerAlarmItem {
@@ -153,6 +179,7 @@ export interface ConversationTurn {
   authorizationRequests?: AuthorizationRequest[];
   citations?: Citation[];
   actionLinks?: ActionLink[];
+  suggestions?: string[];
   error?: string;
 }
 

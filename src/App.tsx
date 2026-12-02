@@ -13,13 +13,16 @@ import { ScreenVisionPanel } from './components/ScreenVisionPanel';
 import { SystemSettingsPanel } from './components/SystemSettingsPanel';
 import { TopBar } from './components/TopBar';
 import { ToshConsole } from './components/ToshConsole';
+import { ToshVoiceHud } from './components/ToshVoiceHud';
 import {
   INITIAL_APPS,
   INITIAL_EMAILS,
   INITIAL_EVENTS,
   INITIAL_FILES,
   INITIAL_MEDIA,
+  INITIAL_MEMORY,
   INITIAL_NOTES,
+  INITIAL_ROUTINES,
   INITIAL_SETTINGS,
   INITIAL_TASKS,
 } from './data/initialState';
@@ -27,13 +30,16 @@ import {
   ActionLink,
   AppId,
   AppModule,
+  AutomationRoutine,
   CalendarEvent,
   ConversationTurn,
+  DailyBriefingData,
   DeviceTarget,
   EmailMessage,
   ExecutedAction,
   FileFolder,
   MediaTrack,
+  MemoryFact,
   NoteItem,
   PowerMode,
   ScreenSnapshot,
@@ -61,6 +67,8 @@ interface PersistedWorkspace {
   events: CalendarEvent[];
   tasks: TaskItem[];
   notes: NoteItem[];
+  memoryFacts: MemoryFact[];
+  routines: AutomationRoutine[];
   terminalLines: string[];
   actionLog: ExecutedAction[];
 }
@@ -87,6 +95,8 @@ function loadInitialWorkspace(): PersistedWorkspace {
           events: parsed.events || INITIAL_EVENTS,
           tasks: parsed.tasks || INITIAL_TASKS,
           notes: parsed.notes || INITIAL_NOTES,
+          memoryFacts: parsed.memoryFacts || INITIAL_MEMORY,
+          routines: parsed.routines || INITIAL_ROUTINES,
           terminalLines: parsed.terminalLines || [
             'TOSH Interactive Shell ready. Type "help" for commands.',
           ],
@@ -106,6 +116,8 @@ function loadInitialWorkspace(): PersistedWorkspace {
     events: INITIAL_EVENTS,
     tasks: INITIAL_TASKS,
     notes: INITIAL_NOTES,
+    memoryFacts: INITIAL_MEMORY,
+    routines: INITIAL_ROUTINES,
     terminalLines: [
       'TOSH Interactive Shell ready. Type "help" for commands.',
     ],
@@ -143,6 +155,10 @@ export default function App() {
   const [events, setEvents] = useState<CalendarEvent[]>(initial.events);
   const [tasks, setTasks] = useState<TaskItem[]>(initial.tasks);
   const [notes, setNotes] = useState<NoteItem[]>(initial.notes);
+  const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>(initial.memoryFacts);
+  const [routines, setRoutines] = useState<AutomationRoutine[]>(initial.routines);
+  const [briefing, setBriefing] = useState<DailyBriefingData | null>(null);
+  const [briefingLoading, setBriefingLoading] = useState(false);
   const [timers, setTimers] = useState<TimerAlarmItem[]>([]);
   const [mediaTracks] = useState<MediaTrack[]>(INITIAL_MEDIA);
   const [activeTrackIndex, setActiveTrackIndex] = useState(0);
@@ -155,6 +171,7 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [lastSpokenText, setLastSpokenText] = useState('');
   const [amplitude, setAmplitude] = useState(0);
   const [attachedScreenFrame, setAttachedScreenFrame] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<ScreenSnapshot[]>([]);
@@ -270,6 +287,8 @@ export default function App() {
         events,
         tasks,
         notes,
+        memoryFacts,
+        routines,
         terminalLines: terminalLines.slice(-80),
         actionLog,
       };
@@ -277,7 +296,7 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, notes, terminalLines, actionLog]);
+  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, notes, memoryFacts, routines, terminalLines, actionLog]);
 
   // Sync Tailwind .dark class on <html>
   useEffect(() => {
@@ -348,20 +367,70 @@ export default function App() {
     [deviceTarget, pairing]
   );
 
-  // Speak via Gemini TTS (/api/tosh/speak)
+  const stopSpeaking = useCallback(() => {
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      audioPlayerRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    cancelAnimationFrame(speakAnimRef.current);
+    setIsSpeaking(false);
+    setAmplitude(0);
+  }, []);
+
+  // Speak via Gemini TTS (/api/tosh/speak) with reliable browser SpeechSynthesis fallback
   const speakText = useCallback(
     async (text: string, voiceOverride?: SystemSettings['voiceName']) => {
-      if (!text.trim()) return;
+      const clean = text.trim();
+      if (!clean) return;
       if (activeSettings.voiceMuted && !voiceOverride) return;
 
-      if (audioPlayerRef.current) {
-        audioPlayerRef.current.pause();
-        audioPlayerRef.current = null;
-      }
-      cancelAnimationFrame(speakAnimRef.current);
+      stopSpeaking();
+      setLastSpokenText(clean);
+
+      const speakWithBrowserFallback = () => {
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          setIsSpeaking(false);
+          setAmplitude(0);
+          return;
+        }
+        try {
+          const utt = new SpeechSynthesisUtterance(clean.slice(0, 500));
+          utt.volume = Math.min(1, Math.max(0.1, activeSettings.volume / 100));
+          utt.rate = 1.02;
+          let tick = 0;
+          const anim = () => {
+            if (!window.speechSynthesis.speaking) return;
+            tick += 0.25;
+            setAmplitude(0.3 + Math.abs(Math.sin(tick)) * 0.5);
+            speakAnimRef.current = requestAnimationFrame(anim);
+          };
+          utt.onstart = () => {
+            setIsSpeaking(true);
+            anim();
+          };
+          utt.onend = () => {
+            cancelAnimationFrame(speakAnimRef.current);
+            setIsSpeaking(false);
+            setAmplitude(0);
+          };
+          utt.onerror = () => {
+            cancelAnimationFrame(speakAnimRef.current);
+            setIsSpeaking(false);
+            setAmplitude(0);
+          };
+          setIsSpeaking(true);
+          window.speechSynthesis.speak(utt);
+        } catch {
+          setIsSpeaking(false);
+          setAmplitude(0);
+        }
+      };
 
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const timeoutId = setTimeout(() => controller.abort(), 9000);
 
       try {
         setIsSpeaking(true);
@@ -370,20 +439,18 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
-            text,
+            text: clean,
             voiceName: voiceOverride || activeSettings.voiceName,
           }),
         });
         clearTimeout(timeoutId);
         if (!res.ok) {
-          setIsSpeaking(false);
-          setAmplitude(0);
+          speakWithBrowserFallback();
           return;
         }
         const data = await parseApiJson<{ audioBase64?: string }>(res);
         if (!data.audioBase64) {
-          setIsSpeaking(false);
-          setAmplitude(0);
+          speakWithBrowserFallback();
           return;
         }
 
@@ -408,18 +475,15 @@ export default function App() {
           setAmplitude(0);
         };
         audio.onerror = () => {
-          cancelAnimationFrame(speakAnimRef.current);
-          setIsSpeaking(false);
-          setAmplitude(0);
+          speakWithBrowserFallback();
         };
         await audio.play();
       } catch {
         clearTimeout(timeoutId);
-        setIsSpeaking(false);
-        setAmplitude(0);
+        speakWithBrowserFallback();
       }
     },
-    [activeSettings.voiceMuted, activeSettings.voiceName, activeSettings.volume]
+    [activeSettings.voiceMuted, activeSettings.voiceName, activeSettings.volume, stopSpeaking]
   );
 
   // Render clean state-aware viewport snapshot onto a canvas as fallback or direct screen capture
@@ -642,6 +706,38 @@ export default function App() {
             );
           }
           updateSettings({ activeWindow: 'notes' });
+        } else if (act.tool === 'manage_memory') {
+          const actionType = String(p.action || 'remember');
+          const key = String(p.key || '').trim();
+          const value = String(p.value || '').trim();
+          const catRaw = String(p.category || 'preference');
+          const category: MemoryFact['category'] =
+            catRaw === 'contact' || catRaw === 'location' || catRaw === 'fact' ? catRaw : 'preference';
+          if (actionType === 'remember' && key && value) {
+            setMemoryFacts((prev) => {
+              const filtered = prev.filter((m) => m.key.toLowerCase() !== key.toLowerCase());
+              return [
+                { id: `mem-${Date.now()}`, key, value, category, updatedAt: nowTimeStr() },
+                ...filtered,
+              ];
+            });
+          } else if (actionType === 'forget' && key) {
+            setMemoryFacts((prev) => prev.filter((m) => !m.key.toLowerCase().includes(key.toLowerCase())));
+          }
+        } else if (act.tool === 'manage_routines') {
+          const actionType = String(p.action || 'run_routine');
+          const name = String(p.name || '').trim();
+          if (actionType === 'create_routine' && name) {
+            setRoutines((prev) => [
+              {
+                id: `rt-${Date.now()}`,
+                name,
+                description: String(p.description || name),
+                prompt: String(p.prompt || name),
+              },
+              ...prev,
+            ]);
+          }
         } else if (act.tool === 'launch_shortcut_action') {
           const actType = String(p.action || '');
           const target = String(p.target || '').toLowerCase();
@@ -839,8 +935,15 @@ export default function App() {
                 remaining: formatCountdown(tm.remainingSeconds),
                 running: tm.running,
               })),
+              savedRoutines: routines.map((r) => ({ name: r.name, prompt: r.prompt })),
               currentTrack: mediaTracks[activeTrackIndex]?.title,
             },
+            userMemory: memoryFacts.map((m) => ({
+              key: m.key,
+              value: m.value,
+              category: m.category,
+            })),
+            replyStyle: activeSettings.replyStyle || 'concise',
             screenFrame: frameToSend || undefined,
           }),
         });
@@ -857,6 +960,7 @@ export default function App() {
           }>;
           citations?: Array<{ title: string; uri: string }>;
           actionLinks?: ActionLink[];
+          suggestions?: string[];
           error?: string;
         }>(res);
 
@@ -878,6 +982,7 @@ export default function App() {
           authorizationRequests: data.authorizationRequests,
           citations: data.citations,
           actionLinks: data.actionLinks,
+          suggestions: data.suggestions,
         };
 
         setTurns((prev) => [...prev, toshTurn]);
@@ -922,7 +1027,9 @@ export default function App() {
       inputValue,
       isProcessing,
       mediaTracks,
+      memoryFacts,
       notes,
+      routines,
       speakText,
       tasks,
       timers,
@@ -1502,6 +1609,243 @@ export default function App() {
     ]
   );
 
+  // Continuous hands-free "Hey TOSH" wake-word listener
+  useEffect(() => {
+    if (!activeSettings.wakeWordEnabled || isListening || isSpeaking || isProcessing) return;
+    const SpeechRec =
+      (window as unknown as { SpeechRecognition?: new () => unknown }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    let cancelled = false;
+    const rec = new SpeechRec() as {
+      lang: string;
+      interimResults: boolean;
+      continuous: boolean;
+      onresult: (ev: {
+        resultIndex: number;
+        results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+      }) => void;
+      onend: () => void;
+      onerror: () => void;
+      start: () => void;
+      stop: () => void;
+    };
+    rec.lang = 'en-US';
+    rec.interimResults = true;
+    rec.continuous = true;
+
+    rec.onresult = (ev) => {
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const transcript = res[0].transcript.trim();
+        const wakeMatch = transcript.match(/\b(?:hey|okay|ok|hi)?\s*tosh[\s,.:!]*(.*)$/i);
+        if (wakeMatch) {
+          const remainder = (wakeMatch[1] || '').trim();
+          if (remainder.length >= 3 && res.isFinal) {
+            playTimerChime(Math.min(50, activeSettings.volume));
+            try { rec.stop(); } catch { /* ignore */ }
+            void sendCommand(remainder);
+            break;
+          } else if (res.isFinal && remainder.length < 3) {
+            playTimerChime(Math.min(50, activeSettings.volume));
+            try { rec.stop(); } catch { /* ignore */ }
+            void toggleVoiceCapture();
+            break;
+          }
+        }
+      }
+    };
+    rec.onerror = () => {
+      // Quietly avoid spin loop on permission denial
+    };
+    rec.onend = () => {
+      if (!cancelled && activeSettings.wakeWordEnabled) {
+        setTimeout(() => {
+          if (!cancelled) {
+            try { rec.start(); } catch { /* ignore */ }
+          }
+        }, 700);
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      // Ignore browser autoplay block
+    }
+
+    return () => {
+      cancelled = true;
+      try {
+        rec.stop();
+      } catch {
+        // Ignore cleanup stop errors
+      }
+    };
+  }, [activeSettings.volume, activeSettings.wakeWordEnabled, isListening, isProcessing, isSpeaking, sendCommand, toggleVoiceCapture]);
+
+  const handleGenerateBriefing = useCallback(async () => {
+    setBriefingLoading(true);
+    try {
+      const res = await fetch('/api/tosh/briefing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          unreadEmails: emails.filter((e) => e.unread),
+          events: events.slice(0, 5),
+          openTasks: tasks.filter((t) => !t.done),
+          notes: notes.slice(0, 4),
+          userMemory: memoryFacts.map((m) => ({ key: m.key, value: m.value })),
+        }),
+      });
+      const data = await parseApiJson<DailyBriefingData & { error?: string }>(res);
+      if (!res.ok) throw new Error(data.error || 'Failed to generate daily briefing.');
+      setBriefing(data);
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `brief-${Date.now()}`,
+          role: 'tosh',
+          text: `${data.headline} — ${data.spokenSummary}`,
+          timestamp: nowTimeStr(),
+          deviceTarget,
+          suggestions: ['Start Deep Focus routine', 'Mark all emails read'],
+        },
+      ]);
+      void speakText(data.spokenSummary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate daily briefing.';
+      setTurns((prev) => [
+        ...prev,
+        { id: `brief-err-${Date.now()}`, role: 'tosh', text: msg, error: msg, timestamp: nowTimeStr(), deviceTarget },
+      ]);
+    } finally {
+      setBriefingLoading(false);
+    }
+  }, [deviceTarget, emails, events, memoryFacts, notes, speakText, tasks]);
+
+  const handleBuildRoutine = useCallback(async (goal: string) => {
+    const res = await fetch('/api/tosh/routine-builder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal }),
+    });
+    const data = await parseApiJson<{ name: string; description: string; prompt: string; error?: string }>(res);
+    if (!res.ok) throw new Error(data.error || 'Failed to build routine.');
+    setRoutines((prev) => [
+      { id: `rt-${Date.now()}`, name: data.name, description: data.description, prompt: data.prompt },
+      ...prev,
+    ]);
+  }, []);
+
+  const handleExtractTasksFromText = useCallback(
+    async (title: string, content: string) => {
+      const res = await fetch('/api/tosh/ai-assist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'extract_tasks', title, content }),
+      });
+      const data = await parseApiJson<{ resultText: string; extractedTasks?: string[]; error?: string }>(res);
+      if (!res.ok) throw new Error(data.error || 'Task extraction failed.');
+      const items = data.extractedTasks || [];
+      if (items.length > 0) {
+        setTasks((prev) => [
+          ...items.map((t, i) => ({
+            id: `t-ai-${Date.now()}-${i}`,
+            title: t,
+            done: false,
+            priority: 'high' as const,
+          })),
+          ...prev,
+        ]);
+      }
+      const msg = items.length > 0 ? `Extracted ${items.length} action item(s) from "${title}" into Tasks.` : data.resultText;
+      setTurns((prev) => [
+        ...prev,
+        { id: `ai-ext-${Date.now()}`, role: 'tosh', text: msg, timestamp: nowTimeStr(), deviceTarget },
+      ]);
+      return msg;
+    },
+    [deviceTarget]
+  );
+
+  const handleAiAssistEmail = useCallback(
+    async (email: EmailMessage, mode: 'draft_reply' | 'extract_tasks') => {
+      if (mode === 'extract_tasks') {
+        await handleExtractTasksFromText(email.subject, `From: ${email.from}\n${email.preview}`);
+        return;
+      }
+      const res = await fetch('/api/tosh/ai-assist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'draft_reply',
+          title: email.subject,
+          sender: email.from,
+          content: email.preview,
+        }),
+      });
+      const data = await parseApiJson<{ subject?: string; resultText: string; error?: string }>(res);
+      if (!res.ok) throw new Error(data.error || 'Failed to draft reply.');
+      setEmails((prev) => [
+        {
+          id: `m-draft-${Date.now()}`,
+          from: 'toshmanu0@gmail.com',
+          to: email.from,
+          subject: data.subject || `Re: ${email.subject}`,
+          preview: data.resultText,
+          timestamp: nowTimeStr(),
+          unread: false,
+          status: 'draft',
+        },
+        ...prev,
+      ]);
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `ai-draft-${Date.now()}`,
+          role: 'tosh',
+          text: `Prepared AI reply draft for "${email.subject}".`,
+          timestamp: nowTimeStr(),
+          deviceTarget,
+        },
+      ]);
+    },
+    [deviceTarget, handleExtractTasksFromText]
+  );
+
+  const handleAiSummarizeInbox = useCallback(async () => {
+    const content = emails
+      .filter((e) => e.status === 'inbox')
+      .map((e) => `From: ${e.from} | Subject: ${e.subject} | Unread: ${e.unread} | ${e.preview}`)
+      .join('\n');
+    const res = await fetch('/api/tosh/ai-assist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'summarize', title: 'Inbox Summary', content }),
+    });
+    const data = await parseApiJson<{ resultText: string }>(res);
+    return data.resultText || null;
+  }, [emails]);
+
+  const handleAiAssistNotes = useCallback(
+    async (mode: 'summarize' | 'extract_tasks') => {
+      const content = notes.map((n) => `# ${n.title}\n${n.content}`).join('\n\n');
+      if (mode === 'extract_tasks') {
+        return handleExtractTasksFromText('Personal Notes', content);
+      }
+      const res = await fetch('/api/tosh/ai-assist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'summarize', title: 'Personal Notes', content }),
+      });
+      const data = await parseApiJson<{ resultText: string }>(res);
+      return data.resultText || null;
+    },
+    [handleExtractTasksFromText, notes]
+  );
+
   const handleResetWorkspace = () => {
     localStorage.removeItem(STORAGE_KEY);
     setDeviceTarget('pc');
@@ -1512,6 +1856,9 @@ export default function App() {
     setEvents(INITIAL_EVENTS);
     setTasks(INITIAL_TASKS);
     setNotes(INITIAL_NOTES);
+    setMemoryFacts(INITIAL_MEMORY);
+    setRoutines(INITIAL_ROUTINES);
+    setBriefing(null);
     setTimers([]);
     setActionLog([]);
     setTurns([]);
@@ -1579,6 +1926,14 @@ export default function App() {
                 bridgeStatus={bridgeStatus}
                 actionLog={actionLog}
                 onQuickCommand={(prompt) => void sendCommand(prompt)}
+                routines={routines}
+                onRunRoutine={(rt) => void sendCommand(rt.prompt)}
+                onBuildRoutine={handleBuildRoutine}
+                onDeleteRoutine={(id) => setRoutines((prev) => prev.filter((r) => r.id !== id))}
+                briefing={briefing}
+                briefingLoading={briefingLoading}
+                onGenerateBriefing={handleGenerateBriefing}
+                onSpeakBriefing={(text) => void speakText(text)}
                 viewportRef={viewportRef}
               />
             )}
@@ -1689,6 +2044,9 @@ export default function App() {
                 onAskToshAboutFile={(file) => {
                   void sendCommand(`Read my file "${file.name}" and summarize its contents cleanly.`);
                 }}
+                onExtractTasksFromFile={async (file) => {
+                  await handleExtractTasksFromText(file.name, file.content || file.previewText || '');
+                }}
                 onAutoOrganize={(folder) => {
                   const target = folder === 'All' ? 'all folders' : `my ${folder} folder`;
                   void sendCommand(
@@ -1718,6 +2076,14 @@ export default function App() {
                   setPhoneBridge((prev) => ({ ...prev, ...patch }))
                 }
                 onTestPhoneShortcut={handleTestPhoneShortcut}
+                memoryFacts={memoryFacts}
+                onAddMemory={(key, value, category) =>
+                  setMemoryFacts((prev) => [
+                    { id: `mem-${Date.now()}`, key, value, category, updatedAt: nowTimeStr() },
+                    ...prev.filter((m) => m.key.toLowerCase() !== key.toLowerCase()),
+                  ])
+                }
+                onRemoveMemory={(id) => setMemoryFacts((prev) => prev.filter((m) => m.id !== id))}
               />
             )}
 
@@ -1742,6 +2108,7 @@ export default function App() {
                     prev.map((t) => (t.id === taskId ? { ...t, done: !t.done } : t))
                   )
                 }
+                notes={notes}
                 mediaTracks={mediaTracks}
                 activeTrackIndex={activeTrackIndex}
                 isMediaPlaying={isMediaPlaying}
@@ -1752,6 +2119,9 @@ export default function App() {
                 }}
                 terminalLines={terminalLines}
                 onRunTerminalCmd={runTerminalCommand}
+                onAiAssistEmail={handleAiAssistEmail}
+                onAiSummarizeInbox={handleAiSummarizeInbox}
+                onAiAssistNotes={handleAiAssistNotes}
               />
             )}
 
@@ -1772,6 +2142,11 @@ export default function App() {
               amplitude={amplitude}
               voiceMuted={activeSettings.voiceMuted}
               onToggleMute={() => updateSettings({ voiceMuted: !activeSettings.voiceMuted })}
+              wakeWordEnabled={Boolean(activeSettings.wakeWordEnabled)}
+              onToggleWakeWord={() =>
+                updateSettings({ wakeWordEnabled: !activeSettings.wakeWordEnabled })
+              }
+              onRequestDailyBriefing={() => void handleGenerateBriefing()}
               deviceTarget={deviceTarget}
               onChangeDevice={setDeviceTarget}
               turns={turns}
@@ -1793,6 +2168,17 @@ export default function App() {
           </div>
         </div>
       </main>
+
+      <ToshVoiceHud
+        coreState={coreState}
+        amplitude={amplitude}
+        liveTranscript={inputValue}
+        lastSpokenText={lastSpokenText}
+        wakeWordEnabled={Boolean(activeSettings.wakeWordEnabled)}
+        onStopListening={stopVoiceCapture}
+        onStopSpeaking={stopSpeaking}
+        onStartVoice={() => void toggleVoiceCapture()}
+      />
     </div>
   );
 }

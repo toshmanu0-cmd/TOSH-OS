@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  CheckSquare,
   ExternalLink,
   FileText,
   Folder,
@@ -37,6 +38,7 @@ interface FileOrganizerProps {
   onSyncPcFiles?: () => void;
   onOpenPcFile?: (file: VirtualFile) => void;
   onAskToshAboutFile?: (file: VirtualFile) => void;
+  onExtractTasksFromFile?: (file: VirtualFile) => Promise<void>;
   pcBridgeConnected?: boolean;
   onAutoOrganize: (folder: FileFolder | 'All') => void;
   isProcessing: boolean;
@@ -74,6 +76,7 @@ export function FileOrganizer({
   onSyncPcFiles,
   onOpenPcFile,
   onAskToshAboutFile,
+  onExtractTasksFromFile,
   pcBridgeConnected,
   onAutoOrganize,
   isProcessing,
@@ -81,6 +84,7 @@ export function FileOrganizer({
   const [selectedFolder, setSelectedFolder] = useState<FileFolder | 'All'>('Downloads');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFileId, setSelectedFileId] = useState<string | null>(files[0]?.id || null);
+  const [extractingId, setExtractingId] = useState<string | null>(null);
   const [showNewForm, setShowNewForm] = useState(false);
   const [newFileName, setNewFileName] = useState('');
   const [newFileContent, setNewFileContent] = useState('');
@@ -501,6 +505,24 @@ export function FileOrganizer({
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       <span>Open on PC</span>
+                    </button>
+                  )}
+                  {onExtractTasksFromFile && (activeFile.content || activeFile.previewText) && (
+                    <button
+                      type="button"
+                      disabled={extractingId === activeFile.id}
+                      onClick={async () => {
+                        setExtractingId(activeFile.id);
+                        try {
+                          await onExtractTasksFromFile(activeFile);
+                        } finally {
+                          setExtractingId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/[0.05] cursor-pointer"
+                    >
+                      <CheckSquare className="h-3.5 w-3.5" />
+                      <span>{extractingId === activeFile.id ? 'Extracting...' : 'Extract Tasks'}</span>
                     </button>
                   )}
                   {onAskToshAboutFile && (

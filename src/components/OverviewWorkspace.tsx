@@ -11,10 +11,13 @@ import {
   Music,
   Pause,
   Play,
+  Plus,
   SkipForward,
+  Sparkles,
   StickyNote,
   Sun,
   Terminal,
+  Trash2,
   Unlock,
   Volume2,
   Wifi,
@@ -27,7 +30,9 @@ import {
 import {
   AppId,
   AppModule,
+  AutomationRoutine,
   CalendarEvent,
+  DailyBriefingData,
   DeviceTarget,
   EmailMessage,
   ExecutedAction,
@@ -66,6 +71,14 @@ interface OverviewWorkspaceProps {
   bridgeStatus?: BridgeStatusInfo | null;
   actionLog: ExecutedAction[];
   onQuickCommand: (prompt: string) => void;
+  routines: AutomationRoutine[];
+  onRunRoutine: (routine: AutomationRoutine) => void;
+  onBuildRoutine: (goal: string) => Promise<void>;
+  onDeleteRoutine: (id: string) => void;
+  briefing: DailyBriefingData | null;
+  briefingLoading: boolean;
+  onGenerateBriefing: () => Promise<void>;
+  onSpeakBriefing: (text: string) => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -103,6 +116,14 @@ export function OverviewWorkspace({
   bridgeStatus,
   actionLog,
   onQuickCommand,
+  routines,
+  onRunRoutine,
+  onBuildRoutine,
+  onDeleteRoutine,
+  briefing,
+  briefingLoading,
+  onGenerateBriefing,
+  onSpeakBriefing,
   viewportRef,
 }: OverviewWorkspaceProps) {
   const [wallpaperBroken, setWallpaperBroken] = useState(false);
@@ -110,6 +131,9 @@ export function OverviewWorkspace({
   const [termInput, setTermInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
+  const [showRoutineForm, setShowRoutineForm] = useState(false);
+  const [routineGoal, setRoutineGoal] = useState('');
+  const [buildingRoutine, setBuildingRoutine] = useState(false);
   const termScrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeTrack = mediaTracks[activeTrackIndex] || mediaTracks[0];
@@ -694,6 +718,144 @@ export function OverviewWorkspace({
           >
             {settings.doNotDisturb ? 'On' : 'Off'}
           </button>
+        </div>
+      </div>
+
+      {/* AI Daily Briefing & Smart Routines */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4 dark:border-white/10 dark:bg-[#12151C]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+              AI Routines & Daily Briefing
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              One-click multi-step automations or a live spoken executive briefing.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void onGenerateBriefing()}
+              disabled={briefingLoading}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 cursor-pointer whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{briefingLoading ? 'Briefing...' : briefing ? 'Refresh Briefing' : 'Daily Briefing'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRoutineForm((v) => !v)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/[0.05] cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>AI Build Routine</span>
+            </button>
+          </div>
+        </div>
+
+        {showRoutineForm && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!routineGoal.trim() || buildingRoutine) return;
+              setBuildingRoutine(true);
+              try {
+                await onBuildRoutine(routineGoal.trim());
+                setRoutineGoal('');
+                setShowRoutineForm(false);
+              } finally {
+                setBuildingRoutine(false);
+              }
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-white/10 dark:bg-white/[0.03]"
+          >
+            <input
+              type="text"
+              value={routineGoal}
+              onChange={(e) => setRoutineGoal(e.target.value)}
+              placeholder='Describe routine (e.g. "Night coding: dark mode, 80% brightness, lo-fi track, 45m timer")'
+              className="h-9 flex-1 min-w-[220px] rounded-md border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+            />
+            <button
+              type="submit"
+              disabled={!routineGoal.trim() || buildingRoutine}
+              className="h-9 rounded-md bg-slate-900 px-3.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40 dark:bg-white dark:text-slate-950 cursor-pointer"
+            >
+              {buildingRoutine ? 'Building...' : 'Create Routine'}
+            </button>
+          </form>
+        )}
+
+        {briefing && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  {briefing.headline}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Generated {briefing.generatedAt} · {briefing.weatherSummary}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSpeakBriefing(briefing.spokenSummary)}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-md border border-amber-500/40 bg-white px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-50 dark:bg-[#12151C] dark:text-amber-300 cursor-pointer"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+                <span>Read Aloud</span>
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+              {briefing.spokenSummary}
+            </p>
+            {briefing.priorities.length > 0 && (
+              <ul className="space-y-1 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                {briefing.priorities.map((item, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <span className="font-mono text-amber-600 dark:text-amber-400">·</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          {routines.map((rt) => (
+            <div
+              key={rt.id}
+              className="flex flex-col justify-between gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-white/10 dark:bg-white/[0.03]"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-xs font-semibold text-slate-900 dark:text-white truncate">
+                    {rt.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteRoutine(rt.id)}
+                    aria-label={`Remove ${rt.name}`}
+                    className="rounded p-1 text-slate-400 hover:text-red-500 cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+                <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-400 line-clamp-2">
+                  {rt.description}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onRunRoutine(rt)}
+                className="inline-flex min-h-[32px] items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:border-amber-500/50 hover:text-amber-700 dark:border-white/10 dark:bg-[#12151C] dark:text-slate-200 dark:hover:text-amber-300 cursor-pointer"
+              >
+                <Play className="h-3 w-3" />
+                <span>Run Routine</span>
+              </button>
+            </div>
+          ))}
         </div>
       </div>
 
