@@ -4,7 +4,10 @@ import {
   Check,
   ExternalLink,
   Laptop,
+  MapPin,
+  MessageSquare,
   Mic,
+  Phone,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -19,6 +22,7 @@ import {
   ConversationTurn,
   DeviceTarget,
 } from '../types/tosh';
+import { sanitizeActionUrl } from '../utils/assistantHelpers';
 import { AcousticCore, CoreState, ProteusEmblem } from './AcousticCore';
 import { PhoneBridgeConfig } from './DeviceBridgeCard';
 
@@ -44,10 +48,10 @@ interface ToshConsoleProps {
 }
 
 const STARTER_COMMANDS = [
-  'Increase brightness to 95% and enable Night Shift',
-  'Organize my messy Downloads folder by category',
-  'Check my inbox and draft a reply to Alex',
-  'Research latest USB4 bandwidth specs and summarize',
+  'Set a 5 minute timer for coffee and check weather in London',
+  'Organize my Downloads folder by file category',
+  'Read my Launch_Checklist.txt file and summarize',
+  'Directions to the nearest coffee shop',
 ];
 
 const STATE_LABEL: Record<CoreState, string> = {
@@ -297,23 +301,58 @@ export function ToshConsole({
                   </div>
                 ))}
 
+              {/* Safe Siri Action Links (Calls, SMS, WhatsApp, Maps, URLs) */}
+              {turn.actionLinks && turn.actionLinks.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {turn.actionLinks.map((lnk, idx) => {
+                    const safeHref = sanitizeActionUrl(lnk.url);
+                    if (!safeHref) return null;
+                    const Icon =
+                      lnk.kind === 'call'
+                        ? Phone
+                        : lnk.kind === 'sms' || lnk.kind === 'whatsapp'
+                        ? MessageSquare
+                        : lnk.kind === 'maps'
+                        ? MapPin
+                        : ExternalLink;
+                    const isExternalWeb = safeHref.startsWith('http');
+                    return (
+                      <a
+                        key={`${safeHref}-${idx}`}
+                        href={safeHref}
+                        target={isExternalWeb ? '_blank' : undefined}
+                        rel={isExternalWeb ? 'noreferrer' : undefined}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/20 dark:text-amber-300 transition-colors"
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{lnk.label}</span>
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* Web Search Citations */}
               {turn.citations && turn.citations.length > 0 && (
                 <div className="space-y-1 pt-1">
                   <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Sources</p>
                   <div className="flex flex-col gap-1">
-                    {turn.citations.map((c, idx) => (
-                      <a
-                        key={`${c.uri}-${idx}`}
-                        href={c.uri}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs text-amber-700 hover:underline dark:text-amber-400 truncate"
-                      >
-                        <ExternalLink className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{c.title}</span>
-                      </a>
-                    ))}
+                    {turn.citations.map((c, idx) => {
+                      const safeUri = sanitizeActionUrl(c.uri);
+                      if (!safeUri) return null;
+                      return (
+                        <a
+                          key={`${safeUri}-${idx}`}
+                          href={safeUri}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs text-amber-700 hover:underline dark:text-amber-400 truncate"
+                        >
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{c.title}</span>
+                        </a>
+                      );
+                    })}
                   </div>
                 </div>
               )}

@@ -3,6 +3,7 @@ import {
   CalendarEvent,
   EmailMessage,
   MediaTrack,
+  NoteItem,
   SystemSettings,
   TaskItem,
   VirtualFile,
@@ -248,6 +249,16 @@ export const INITIAL_APPS: AppModule[] = [
     scopes: ['Read Inbox', 'Draft Messages', 'Send Outbound Mail'],
     lastAccessed: null,
   },
+  {
+    id: 'notes',
+    name: 'Notes & Reminders',
+    category: 'Assistant',
+    description: 'Create, append, search notes, shopping lists, and quick timers.',
+    platforms: ['PC', 'Phone'],
+    authorized: true,
+    scopes: ['Create & Edit Notes', 'Manage Timers & Alarms'],
+    lastAccessed: null,
+  },
 ];
 
 export const INITIAL_EMAILS: EmailMessage[] = [
@@ -317,4 +328,13 @@ export const INITIAL_MEDIA: MediaTrack[] = [
   { id: 'tr-1', title: 'Orbital Focus (Ambient Stem)', artist: 'K. Watanabe', duration: '04:48' },
   { id: 'tr-2', title: 'Anodized Pulse', artist: 'Monolith Sessions', duration: '03:52' },
   { id: 'tr-3', title: 'Low-Pass Nocturne', artist: 'Berlin Modular', duration: '05:16' },
+];
+
+export const INITIAL_NOTES: NoteItem[] = [
+  {
+    id: 'n-1',
+    title: 'Quick Reminders',
+    content: '• Review TA-400 CNC tolerances\n• Sync PC Companion Agent startup shortcut',
+    updatedAt: 'Today 09:30',
+  },
 ];

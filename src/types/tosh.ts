@@ -12,7 +12,8 @@ export type AppId =
   | 'browser'
   | 'calendar'
   | 'media'
-  | 'mail';
+  | 'mail'
+  | 'notes';
 
 export interface SystemSettings {
   brightness: number; // 15 - 100
@@ -43,8 +44,10 @@ export interface VirtualFile {
   sizeBytes: number;
   modifiedAt: string;
   previewText?: string;
+  content?: string;
   imageUrl?: string;
-  source?: 'virtual' | 'local';
+  source?: 'virtual' | 'local' | 'pc';
+  pcPath?: string;
 }
 
 export interface EmailMessage {
@@ -71,6 +74,31 @@ export interface TaskItem {
   title: string;
   done: boolean;
   priority: 'high' | 'normal';
+}
+
+export interface NoteItem {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface TimerAlarmItem {
+  id: string;
+  kind: 'timer' | 'alarm';
+  label: string;
+  totalSeconds: number;
+  remainingSeconds: number;
+  targetTimeStr?: string;
+  running: boolean;
+  completed: boolean;
+  createdAt: string;
+}
+
+export interface ActionLink {
+  label: string;
+  url: string;
+  kind: 'maps' | 'call' | 'sms' | 'whatsapp' | 'web' | 'mail';
 }
 
 export interface MediaTrack {
@@ -124,6 +152,7 @@ export interface ConversationTurn {
   executedActions?: ExecutedAction[];
   authorizationRequests?: AuthorizationRequest[];
   citations?: Citation[];
+  actionLinks?: ActionLink[];
   error?: string;
 }
 

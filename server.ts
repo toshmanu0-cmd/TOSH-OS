@@ -559,7 +559,13 @@ function buildActionSummary(
     parts.push(webSummaries.join('\n\n'));
   }
 
-  const nonWeb = executedActions.filter((a) => a.tool !== 'web_research');
+  const nonWeb = executedActions.filter(
+    (a) =>
+      a.tool !== 'web_research' &&
+      a.tool !== 'get_weather' &&
+      a.tool !== 'calculate_or_convert' &&
+      !(a.tool === 'organize_files' && a.payload?.action === 'read_file')
+  );
   if (nonWeb.length > 0) {
     parts.push(nonWeb.map((a) => a.summary).join('. ') + '.');
   }
@@ -582,6 +588,276 @@ function extractReadableError(err: unknown): string {
     // Not a JSON string
   }
   return raw;
+}
+
+const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:', 'sms:']);
+
+function sanitizeSafeUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (!SAFE_URL_PROTOCOLS.has(parsed.protocol.toLowerCase())) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function wmoWeatherDescription(code: number): string {
+  if (code === 0) return 'Clear sky';
+  if (code === 1) return 'Mainly clear';
+  if (code === 2) return 'Partly cloudy';
+  if (code === 3) return 'Overcast';
+  if (code === 45 || code === 48) return 'Foggy';
+  if (code >= 51 && code <= 55) return 'Drizzle';
+  if (code >= 61 && code <= 65) return 'Rain';
+  if (code >= 66 && code <= 67) return 'Freezing rain';
+  if (code >= 71 && code <= 77) return 'Snow';
+  if (code >= 80 && code <= 82) return 'Rain showers';
+  if (code >= 85 && code <= 86) return 'Snow showers';
+  if (code >= 95) return 'Thunderstorm';
+  return 'Mixed conditions';
+}
+
+async function fetchLiveWeather(location: string): Promise<{ ok: boolean; summary: string; report: string }> {
+  const cleanLoc = location.trim();
+  if (!cleanLoc) {
+    return { ok: false, summary: 'Weather lookup failed', report: 'Please specify a city or location for weather.' };
+  }
+  const geoCtrl = new AbortController();
+  const geoTimer = setTimeout(() => geoCtrl.abort(), 5000);
+  try {
+    const geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanLoc)}&count=1&language=en&format=json`,
+      { signal: geoCtrl.signal }
+    );
+    clearTimeout(geoTimer);
+    if (!geoRes.ok) throw new Error(`Geocoding HTTP ${geoRes.status}`);
+    const geoJson = (await geoRes.json()) as {
+      results?: Array<{ name: string; country?: string; admin1?: string; latitude: number; longitude: number }>;
+    };
+    const place = geoJson.results?.[0];
+    if (!place) {
+      return { ok: false, summary: `Location not found: ${cleanLoc}`, report: `Could not find weather coordinates for "${cleanLoc}".` };
+    }
+
+    const wxCtrl = new AbortController();
+    const wxTimer = setTimeout(() => wxCtrl.abort(), 6000);
+    try {
+      const wxRes = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto`,
+        { signal: wxCtrl.signal }
+      );
+      clearTimeout(wxTimer);
+      if (!wxRes.ok) throw new Error(`Forecast HTTP ${wxRes.status}`);
+      const wx = (await wxRes.json()) as {
+        current?: {
+          temperature_2m: number;
+          apparent_temperature: number;
+          relative_humidity_2m: number;
+          weather_code: number;
+          wind_speed_10m: number;
+        };
+        daily?: {
+          temperature_2m_max?: number[];
+          temperature_2m_min?: number[];
+          precipitation_probability_max?: number[];
+        };
+      };
+      const cur = wx.current;
+      if (!cur) throw new Error('No current weather data available.');
+      const tempC = Math.round(cur.temperature_2m);
+      const tempF = Math.round((cur.temperature_2m * 9) / 5 + 32);
+      const feelsC = Math.round(cur.apparent_temperature);
+      const feelsF = Math.round((cur.apparent_temperature * 9) / 5 + 32);
+      const highC = wx.daily?.temperature_2m_max?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_max[0]) : tempC;
+      const lowC = wx.daily?.temperature_2m_min?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_min[0]) : tempC;
+      const rainChance = wx.daily?.precipitation_probability_max?.[0] ?? 0;
+      const cond = wmoWeatherDescription(cur.weather_code);
+      const label = [place.name, place.admin1, place.country].filter(Boolean).slice(0, 2).join(', ');
+      const report = `${label}: ${cond}, ${tempC}°C (${tempF}°F, feels like ${feelsC}°C / ${feelsF}°F). High ${highC}°C / Low ${lowC}°C, humidity ${cur.relative_humidity_2m}%, wind ${Math.round(cur.wind_speed_10m)} km/h, precip chance ${rainChance}%.`;
+      return { ok: true, summary: `Weather for ${place.name}: ${tempC}°C / ${tempF}°F · ${cond}`, report };
+    } finally {
+      clearTimeout(wxTimer);
+    }
+  } catch (err) {
+    clearTimeout(geoTimer);
+    const msg = err instanceof Error ? err.message : 'Weather service unavailable';
+    return { ok: false, summary: `Weather lookup failed`, report: `Could not retrieve live weather (${msg}).` };
+  }
+}
+
+function safeEvalArithmetic(expr: string): number | null {
+  const cleaned = expr.replace(/×/g, '*').replace(/÷/g, '/').replace(/\^/g, '**').replace(/,/g, '').trim();
+  if (!cleaned || cleaned.length > 120) return null;
+  if (!/^[0-9+\-*/().%\s]+$/.test(cleaned)) return null;
+  // Recursive-descent arithmetic parser (no eval / no Function)
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < cleaned.length && /\s/.test(cleaned[pos])) pos++;
+  };
+  const parseExpr = (): number => {
+    let left = parseTerm();
+    while (true) {
+      skipWs();
+      const ch = cleaned[pos];
+      if (ch === '+' || ch === '-') {
+        pos++;
+        const right = parseTerm();
+        left = ch === '+' ? left + right : left - right;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+  const parseTerm = (): number => {
+    let left = parsePower();
+    while (true) {
+      skipWs();
+      const ch = cleaned[pos];
+      if (ch === '*' && cleaned[pos + 1] !== '*') {
+        pos++;
+        left *= parsePower();
+      } else if (ch === '/') {
+        pos++;
+        const right = parsePower();
+        if (right === 0) throw new Error('Division by zero');
+        left /= right;
+      } else if (ch === '%') {
+        pos++;
+        left %= parsePower();
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+  const parsePower = (): number => {
+    const base = parseFactor();
+    skipWs();
+    if (cleaned[pos] === '*' && cleaned[pos + 1] === '*') {
+      pos += 2;
+      return Math.pow(base, parsePower());
+    }
+    return base;
+  };
+  const parseFactor = (): number => {
+    skipWs();
+    const ch = cleaned[pos];
+    if (ch === '+') {
+      pos++;
+      return parseFactor();
+    }
+    if (ch === '-') {
+      pos++;
+      return -parseFactor();
+    }
+    if (ch === '(') {
+      pos++;
+      const val = parseExpr();
+      skipWs();
+      if (cleaned[pos] !== ')') throw new Error('Unmatched parenthesis');
+      pos++;
+      return val;
+    }
+    const start = pos;
+    while (pos < cleaned.length && /[0-9.]/.test(cleaned[pos])) pos++;
+    if (start === pos) throw new Error('Unexpected token');
+    const num = Number(cleaned.slice(start, pos));
+    if (!Number.isFinite(num)) throw new Error('Invalid number');
+    return num;
+  };
+  try {
+    const result = parseExpr();
+    skipWs();
+    if (pos !== cleaned.length || !Number.isFinite(result)) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+async function evaluateCalculateOrConvert(expression: string): Promise<{ summary: string; resultText: string }> {
+  const raw = expression.trim();
+  const unitMatch = raw.match(/^(-?\d+(?:\.\d+)?)\s*°?\s*([a-zA-Z]+)\s+(?:to|in)\s+°?\s*([a-zA-Z]+)$/i);
+  if (unitMatch) {
+    const val = Number(unitMatch[1]);
+    const from = unitMatch[2].toLowerCase();
+    const to = unitMatch[3].toLowerCase();
+    const fmt = (n: number) => Number(n.toFixed(4)).toString();
+
+    // Temperature
+    const isTemp = (u: string) => ['c', 'celsius', 'f', 'fahrenheit', 'k', 'kelvin'].includes(u);
+    if (isTemp(from) && isTemp(to)) {
+      const fNorm = from[0];
+      const tNorm = to[0];
+      const inC = fNorm === 'c' ? val : fNorm === 'f' ? ((val - 32) * 5) / 9 : val - 273.15;
+      const out = tNorm === 'c' ? inC : tNorm === 'f' ? (inC * 9) / 5 + 32 : inC + 273.15;
+      const text = `${val}°${fNorm.toUpperCase()} = ${fmt(out)}°${tNorm.toUpperCase()}`;
+      return { summary: text, resultText: text };
+    }
+
+    // Length
+    const lengthMeters: Record<string, number> = {
+      m: 1, meter: 1, meters: 1,
+      km: 1000, kilometer: 1000, kilometers: 1000,
+      cm: 0.01, mm: 0.001,
+      mi: 1609.344, mile: 1609.344, miles: 1609.344,
+      ft: 0.3048, foot: 0.3048, feet: 0.3048,
+      in: 0.0254, inch: 0.0254, inches: 0.0254,
+      yd: 0.9144, yard: 0.9144, yards: 0.9144,
+    };
+    if (lengthMeters[from] && lengthMeters[to]) {
+      const out = (val * lengthMeters[from]) / lengthMeters[to];
+      const text = `${val} ${from} = ${fmt(out)} ${to}`;
+      return { summary: text, resultText: text };
+    }
+
+    // Weight
+    const weightGrams: Record<string, number> = {
+      g: 1, gram: 1, grams: 1,
+      kg: 1000, kilogram: 1000, kilograms: 1000,
+      mg: 0.001,
+      lb: 453.59237, lbs: 453.59237, pound: 453.59237, pounds: 453.59237,
+      oz: 28.34952, ounce: 28.34952, ounces: 28.34952,
+    };
+    if (weightGrams[from] && weightGrams[to]) {
+      const out = (val * weightGrams[from]) / weightGrams[to];
+      const text = `${val} ${from} = ${fmt(out)} ${to}`;
+      return { summary: text, resultText: text };
+    }
+
+    // Currency live lookup
+    if (from.length === 3 && to.length === 3) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const resp = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(from.toUpperCase())}`, {
+          signal: ctrl.signal,
+        });
+        clearTimeout(t);
+        if (resp.ok) {
+          const data = (await resp.json()) as { rates?: Record<string, number> };
+          const rate = data.rates?.[to.toUpperCase()];
+          if (typeof rate === 'number') {
+            const out = val * rate;
+            const text = `${val} ${from.toUpperCase()} = ${out.toFixed(2)} ${to.toUpperCase()}`;
+            return { summary: text, resultText: text };
+          }
+        }
+      } catch {
+        clearTimeout(t);
+      }
+    }
+  }
+
+  const mathResult = safeEvalArithmetic(raw);
+  if (mathResult !== null) {
+    const formatted = Number.isInteger(mathResult) ? String(mathResult) : Number(mathResult.toFixed(6)).toString();
+    return { summary: `${raw} = ${formatted}`, resultText: `${raw} = ${formatted}` };
+  }
+
+  return { summary: `Calculated "${raw}"`, resultText: raw };
 }
 
 const TOSH_TOOLS: FunctionDeclaration[] = [
@@ -635,7 +911,7 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
         activeWindow: {
           type: Type.STRING,
           description:
-            'Focus a specific app window on the device viewport: "settings", "files", "vision", "terminal", "browser", "calendar", "media", "mail".',
+            'Focus a specific app window on the device viewport: "settings", "files", "vision", "terminal", "browser", "calendar", "media", "mail", "notes".',
         },
       },
     },
@@ -643,14 +919,14 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
   {
     name: 'organize_files',
     description:
-      'Organize, move, rename, create, or delete files across folders (Downloads, Desktop, Documents, Media, Projects). Requires the "files" app to be authorized.',
+      'Access, scan, read, open, organize, move, rename, create, or delete permitted files across folders (Downloads, Desktop, Documents, Media, Projects). Requires the "files" app to be authorized.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
           description:
-            'Operation type: "batch_move" (organize multiple files into folders/subfolders), "rename", "create_file", or "delete".',
+            'Operation type: "batch_move", "rename", "create_file", "delete", "read_file", "scan_files", or "open_file".',
         },
         operations: {
           type: Type.ARRAY,
@@ -674,11 +950,15 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
         },
         fileName: {
           type: Type.STRING,
-          description: 'For "create_file": the new filename.',
+          description: 'For "create_file", "read_file", or "open_file": the filename.',
+        },
+        fileId: {
+          type: Type.STRING,
+          description: 'For "read_file" or "open_file": exact fileId.',
         },
         folder: {
           type: Type.STRING,
-          description: 'For "create_file": target folder.',
+          description: 'Target folder.',
         },
         content: {
           type: Type.STRING,
@@ -706,7 +986,7 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
         command: {
           type: Type.STRING,
           description:
-            'Action to execute. mail: "draft_email" | "send_email" | "mark_all_read"; calendar: "create_event" | "add_task" | "complete_task"; media: "play" | "pause" | "next_track" | "select_track"; terminal: "run_shell".',
+            'Action to execute. mail: "draft_email" | "send_email" | "mark_all_read"; calendar: "create_event" | "add_task" | "complete_task"; media: "play" | "pause" | "next_track" | "previous_track" | "select_track" | "mute"; terminal: "run_shell".',
         },
         to: { type: Type.STRING, description: 'Recipient email address (for mail).' },
         subject: { type: Type.STRING, description: 'Email subject or event/task title.' },
@@ -717,6 +997,95 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
         trackQuery: { type: Type.STRING, description: 'Track title or index to play.' },
       },
       required: ['appId', 'command'],
+    },
+  },
+  {
+    name: 'manage_timer_alarm',
+    description:
+      'Siri-style countdown timers and alarms. Use when the user asks to set, check, or cancel a timer or alarm.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "set_timer", "set_alarm", "cancel_timer", "list_timers".',
+        },
+        seconds: { type: Type.NUMBER, description: 'Duration in seconds.' },
+        minutes: { type: Type.NUMBER, description: 'Duration in minutes.' },
+        hours: { type: Type.NUMBER, description: 'Duration in hours.' },
+        alarmTime: { type: Type.STRING, description: '24h or 12h target clock time for alarms (e.g. "07:30", "18:45").' },
+        label: { type: Type.STRING, description: 'Label for the timer or alarm (e.g. "Tea", "Standup").' },
+        timerId: { type: Type.STRING, description: 'Optional timer ID when canceling.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'get_weather',
+    description:
+      'Get real-time live weather, temperature, wind, and today forecast for any city or location worldwide.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        location: { type: Type.STRING, description: 'City or region name (e.g. "London", "New York", "Nairobi").' },
+      },
+      required: ['location'],
+    },
+  },
+  {
+    name: 'calculate_or_convert',
+    description:
+      'Perform exact arithmetic calculations, unit conversions (temp, length, weight), or live currency conversions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        expression: {
+          type: Type.STRING,
+          description: 'Math expression or conversion, e.g. "(18 * 42) + 15", "72 F to C", "100 USD to EUR", "10 km to miles".',
+        },
+      },
+      required: ['expression'],
+    },
+  },
+  {
+    name: 'manage_notes',
+    description:
+      'Create, append to, list, or delete personal notes and quick lists (requires "notes" app to be authorized).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "create_note", "append_note", "list_notes", "delete_note".',
+        },
+        title: { type: Type.STRING, description: 'Note title.' },
+        content: { type: Type.STRING, description: 'Note text content or item to append.' },
+        noteId: { type: Type.STRING, description: 'Optional note ID.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'launch_shortcut_action',
+    description:
+      'Siri-style communications & quick launcher: place a phone call, prepare an SMS or WhatsApp message, search/open Maps directions, open a website URL, or launch a desktop/phone app.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "open_url", "maps_directions", "maps_search", "call_phone", "send_sms", "send_whatsapp", "open_app".',
+        },
+        target: {
+          type: Type.STRING,
+          description: 'Phone number, address/place name, https:// URL, or app name ("calculator", "notepad", "settings", "browser", "files", "terminal", "mail", "calendar", "media").',
+        },
+        message: {
+          type: Type.STRING,
+          description: 'Optional message body for SMS or WhatsApp.',
+        },
+      },
+      required: ['action', 'target'],
     },
   },
   {
@@ -743,7 +1112,7 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
       properties: {
         appId: {
           type: Type.STRING,
-          description: 'The unauthorized appId required ("mail", "settings", "files", "vision", "terminal", "browser", "calendar", "media").',
+          description: 'The unauthorized appId required ("mail", "settings", "files", "vision", "terminal", "browser", "calendar", "media", "notes").',
         },
         reason: {
           type: Type.STRING,
@@ -773,6 +1142,9 @@ interface CommandRequestBody {
     subPath?: string;
     category: string;
     sizeBytes: number;
+    previewText?: string;
+    source?: string;
+    pcPath?: string;
   }>;
   apps?: AppPayloadItem[];
   appContext?: Record<string, unknown>;
@@ -813,20 +1185,37 @@ async function startServer() {
       const apps = Array.isArray(body.apps) ? body.apps : [];
       const appMap = new Map<string, AppPayloadItem>(apps.map((a) => [a.id, a]));
 
+      const filesAuthorized = appMap.get('files')?.authorized ?? true;
+      const visibleFiles = filesAuthorized
+        ? (body.files || []).slice(0, 80).map((f) => ({
+            id: f.id,
+            name: f.name,
+            folder: f.folder,
+            subPath: f.subPath,
+            category: f.category,
+            sizeBytes: f.sizeBytes,
+            source: f.source,
+            ...(f.previewText ? { previewText: String(f.previewText).slice(0, 600) } : {}),
+          }))
+        : [];
+
       const systemInstruction = [
-        'You are TOSH, an intelligent, calm, precision-engineered personal OS operator managing the user’s PC and Phone in real time.',
+        'You are TOSH, an intelligent, calm, precision-engineered personal OS operator and Siri-grade personal assistant managing the user’s PC and Phone in real time.',
         'Style: concise, direct, warm-professional, zero theatrical fluff or sci-fi clichés. Speak like a hyper-capable chief of staff operating real hardware and software.',
-        `Active target device: ${deviceTarget.toUpperCase()}.`,
+        `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
         `App Authorization Matrix: ${JSON.stringify(apps.map((a) => ({ id: a.id, name: a.name, authorized: a.authorized })))}`,
-        `Current Files (${body.files?.length || 0} items): ${JSON.stringify(body.files || [])}`,
-        `Live App Context (emails, events, tasks, media): ${JSON.stringify(body.appContext || {})}`,
+        filesAuthorized
+          ? `Permitted Files (${visibleFiles.length} items, including mounted local & synced PC files): ${JSON.stringify(visibleFiles)}`
+          : 'Files access is currently RESTRICTED (authorized: false). Call request_app_authorization("files", ...) if the user asks to inspect/modify files.',
+        `Live App Context (emails, events, tasks, notes, timers, media): ${JSON.stringify(body.appContext || {})}`,
         'RULES:',
-        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), organize/move/create/delete files, or control apps (mail, calendar, tasks, media, terminal, web research), ALWAYS call the corresponding function tools.',
-        '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` (or attempt the tool—authorization is checked) and clearly tell the user you paused pending their authorization.',
+        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/organize files, control apps (mail, calendar, tasks, media, terminal), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
+        '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` and clearly tell the user you paused pending their authorization.',
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
-        '4. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths (e.g., Invoices, Installers, Audio) using `organize_files` with `action: "batch_move"`.',
-        '5. Keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a detailed screen or search result).',
+        '4. When the user asks about the contents of one of their permitted files, use the `previewText` already in context or call `organize_files` with `action: "read_file"`.',
+        '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
+        '6. Keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result).',
       ].join('\n');
 
       const executedActions: Array<{
@@ -845,6 +1234,7 @@ async function startServer() {
         pendingPrompt: string;
       }> = [];
       const citations: Array<{ title: string; uri: string }> = [];
+      const actionLinks: Array<{ label: string; url: string; kind: 'maps' | 'call' | 'sms' | 'whatsapp' | 'web' | 'mail' }> = [];
       const webSummaries: string[] = [];
 
       let modelUsed = '';
@@ -965,6 +1355,11 @@ async function startServer() {
           if (callName === 'update_system_setting') requiredAppId = 'settings';
           else if (callName === 'organize_files') requiredAppId = 'files';
           else if (callName === 'web_research') requiredAppId = 'browser';
+          else if (callName === 'manage_notes') requiredAppId = 'notes';
+          else if (callName === 'manage_timer_alarm') requiredAppId = 'notes';
+          else if (callName === 'get_weather') requiredAppId = 'browser';
+          else if (callName === 'calculate_or_convert') requiredAppId = 'settings';
+          else if (callName === 'launch_shortcut_action') requiredAppId = 'browser';
           else if (callName === 'control_app') requiredAppId = String(args.appId || 'terminal');
           else if (callName === 'request_app_authorization') {
             const reqAppId = String(args.appId || 'mail');
@@ -991,6 +1386,103 @@ async function startServer() {
               appName: appInfo?.name || requiredAppId,
               reason: `Authorization required for ${appInfo?.name || requiredAppId} to run "${callName}".`,
               pendingPrompt: prompt,
+            });
+            continue;
+          }
+
+          if (callName === 'get_weather') {
+            const loc = String(args.location || 'New York');
+            const wx = await fetchLiveWeather(loc);
+            webSummaries.push(wx.report);
+            executedActions.push({
+              id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              tool: callName,
+              appId: 'browser',
+              summary: wx.summary,
+              payload: { location: loc, report: wx.report },
+              timestamp: now,
+            });
+            continue;
+          }
+
+          if (callName === 'calculate_or_convert') {
+            const expr = String(args.expression || prompt);
+            const calc = await evaluateCalculateOrConvert(expr);
+            webSummaries.push(calc.resultText);
+            executedActions.push({
+              id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              tool: callName,
+              appId: 'settings',
+              summary: calc.summary,
+              payload: { expression: expr, result: calc.resultText },
+              timestamp: now,
+            });
+            continue;
+          }
+
+          if (callName === 'launch_shortcut_action') {
+            const actType = String(args.action || 'open_app');
+            const target = String(args.target || '').trim();
+            const message = String(args.message || '').trim();
+            let generatedUrl: string | null = null;
+            let linkKind: 'maps' | 'call' | 'sms' | 'whatsapp' | 'web' | 'mail' = 'web';
+            let label = `Open ${target}`;
+
+            if (actType === 'open_url') {
+              const candidate = /^https?:\/\//i.test(target) ? target : `https://${target}`;
+              generatedUrl = sanitizeSafeUrl(candidate);
+              linkKind = 'web';
+              label = `Open ${target}`;
+            } else if (actType === 'maps_directions') {
+              generatedUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(target)}`;
+              linkKind = 'maps';
+              label = `Directions to ${target}`;
+            } else if (actType === 'maps_search') {
+              generatedUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(target)}`;
+              linkKind = 'maps';
+              label = `Map: ${target}`;
+            } else if (actType === 'call_phone') {
+              const digits = target.replace(/[^\d+]/g, '');
+              if (digits) generatedUrl = sanitizeSafeUrl(`tel:${digits}`);
+              linkKind = 'call';
+              label = `Call ${target}`;
+            } else if (actType === 'send_sms') {
+              const digits = target.replace(/[^\d+]/g, '');
+              if (digits) {
+                generatedUrl = sanitizeSafeUrl(
+                  `sms:${digits}${message ? `?body=${encodeURIComponent(message)}` : ''}`
+                );
+              }
+              linkKind = 'sms';
+              label = `Text ${target}`;
+            } else if (actType === 'send_whatsapp') {
+              const digits = target.replace(/[^\d]/g, '');
+              if (digits) {
+                generatedUrl = sanitizeSafeUrl(
+                  `https://wa.me/${digits}${message ? `?text=${encodeURIComponent(message)}` : ''}`
+                );
+              }
+              linkKind = 'whatsapp';
+              label = `WhatsApp ${target}`;
+            }
+
+            if (generatedUrl) {
+              actionLinks.push({ label, url: generatedUrl, kind: linkKind });
+            }
+
+            executedActions.push({
+              id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              tool: callName,
+              appId: 'browser',
+              summary: generatedUrl ? label : `Launch ${target}`,
+              payload: {
+                action: actType,
+                target,
+                message,
+                url: generatedUrl || undefined,
+                targetDevice: deviceTarget,
+              },
+              timestamp: now,
             });
             continue;
           }
@@ -1088,12 +1580,55 @@ async function startServer() {
                 : `Updated system settings on ${targetLabel}`;
           } else if (callName === 'organize_files') {
             const ops = Array.isArray(args.operations) ? args.operations.length : 1;
+            if (args.action === 'read_file') {
+              const match = (body.files || []).find(
+                (f) =>
+                  (args.fileId && f.id === args.fileId) ||
+                  (args.fileName && f.name.toLowerCase() === String(args.fileName).toLowerCase())
+              );
+              summary = `Read file ${match?.name || String(args.fileName || args.fileId || '')}`;
+              if (match?.previewText && !finalText) {
+                webSummaries.push(`${match.name}:\n${match.previewText.slice(0, 600)}`);
+              }
+            } else if (args.action === 'scan_files') {
+              summary = 'Scanned permitted folders';
+            } else if (args.action === 'open_file') {
+              summary = `Opened ${String(args.fileName || args.fileId || 'file')}`;
+            } else {
+              summary =
+                args.action === 'batch_move'
+                  ? `Organized ${ops} file${ops === 1 ? '' : 's'}`
+                  : args.action === 'create_file'
+                  ? `Created ${String(args.fileName || 'file')}`
+                  : `Updated files (${String(args.action)})`;
+            }
+          } else if (callName === 'manage_timer_alarm') {
+            const act = String(args.action || 'set_timer');
+            const label = String(args.label || (act === 'set_alarm' ? 'Alarm' : 'Timer'));
+            if (act === 'set_timer') {
+              const totalSec =
+                (Number(args.hours || 0) * 3600) +
+                (Number(args.minutes || 0) * 60) +
+                Number(args.seconds || 0);
+              const mins = Math.round(totalSec / 60);
+              summary = `Set timer "${label}" for ${totalSec >= 60 ? `${mins}m` : `${totalSec}s`}`;
+            } else if (act === 'set_alarm') {
+              summary = `Set alarm "${label}" for ${String(args.alarmTime || '07:00')}`;
+            } else if (act === 'cancel_timer') {
+              summary = `Canceled timer${args.label ? ` "${label}"` : ''}`;
+            } else {
+              summary = 'Listed active timers & alarms';
+            }
+          } else if (callName === 'manage_notes') {
+            const act = String(args.action || 'create_note');
             summary =
-              args.action === 'batch_move'
-                ? `Organized ${ops} file${ops === 1 ? '' : 's'}`
-                : args.action === 'create_file'
-                ? `Created ${String(args.fileName || 'file')}`
-                : `Updated files (${String(args.action)})`;
+              act === 'create_note'
+                ? `Created note "${String(args.title || 'Note')}"`
+                : act === 'append_note'
+                ? `Updated note "${String(args.title || 'Quick Reminders')}"`
+                : act === 'delete_note'
+                ? `Deleted note`
+                : 'Listed personal notes';
           } else if (callName === 'control_app') {
             summary = `${appInfo?.name || requiredAppId}: ${String(args.command)}`;
           }
@@ -1122,6 +1657,7 @@ async function startServer() {
         executedActions,
         authorizationRequests,
         citations: citations.slice(0, 5),
+        actionLinks,
         modelUsed,
       });
     } catch (err) {
@@ -1265,12 +1801,38 @@ async function startServer() {
     lastSeen: number;
     agentPlatform?: string;
     agentHostname?: string;
+    allowedFolders?: string[];
+    pcFiles?: Array<{
+      id: string;
+      name: string;
+      folder: string;
+      subPath?: string;
+      category: string;
+      sizeBytes: number;
+      modifiedAt: string;
+      previewText?: string;
+      source: 'pc';
+      pcPath: string;
+    }>;
     queue: BridgeQueuedAction[];
-    recentExecutions: Array<{ id: string; summary: string; ok: boolean; at: string }>;
+    recentExecutions: Array<{
+      id: string;
+      summary: string;
+      ok: boolean;
+      at: string;
+      output?: string;
+      data?: Record<string, unknown>;
+    }>;
   }
 
   const bridgeSessions = new Map<string, BridgeSession>();
-  const ALLOWED_BRIDGE_TOOLS = new Set(['update_system_setting', 'organize_files', 'control_app']);
+  const ALLOWED_BRIDGE_TOOLS = new Set([
+    'update_system_setting',
+    'organize_files',
+    'control_app',
+    'manage_notes',
+    'launch_shortcut_action',
+  ]);
 
   function pruneBridgeSessions() {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -1339,6 +1901,8 @@ async function startServer() {
       lastSeen: session.lastSeen ? new Date(session.lastSeen).toISOString() : undefined,
       agentPlatform: session.agentPlatform,
       agentHostname: session.agentHostname,
+      allowedFolders: session.allowedFolders || [],
+      pcFiles: session.pcFiles || [],
       pendingCount: session.queue.length,
       recentExecutions: session.recentExecutions,
     });
@@ -1390,6 +1954,13 @@ async function startServer() {
     if (typeof req.query.hostname === 'string') {
       session.agentHostname = req.query.hostname.slice(0, 64);
     }
+    if (typeof req.query.folders === 'string' && req.query.folders.trim()) {
+      session.allowedFolders = req.query.folders
+        .split('|')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+    }
     const batch = session.queue.splice(0, 10);
     res.json({ actions: batch });
   });
@@ -1407,21 +1978,28 @@ async function startServer() {
     for (const r of results) {
       if (!r || typeof r !== 'object') continue;
       const item = r as Record<string, unknown>;
+      const dataObj =
+        item.data && typeof item.data === 'object' ? (item.data as Record<string, unknown>) : undefined;
+      if (dataObj?.type === 'files_list' && Array.isArray(dataObj.files)) {
+        session.pcFiles = dataObj.files as BridgeSession['pcFiles'];
+      }
       session.recentExecutions.unshift({
         id: String(item.id || Date.now()),
         summary: String(item.summary || 'Action completed'),
         ok: Boolean(item.ok),
         at: nowLabel,
+        ...(typeof item.output === 'string' && item.output ? { output: item.output.slice(0, 4000) } : {}),
+        ...(dataObj ? { data: dataObj } : {}),
       });
     }
-    session.recentExecutions = session.recentExecutions.slice(0, 12);
+    session.recentExecutions = session.recentExecutions.slice(0, 15);
     res.json({ ok: true });
   });
 
   app.get('/api/bridge/agent.mjs', (_req, res) => {
     const agentScript = `#!/usr/bin/env node
-// TOSH PC Companion Agent v2.0 (Windows / macOS / Linux)
-// Run: node tosh-pc-agent.mjs --server="https://..." --pair="pc-..." --token="..."
+// TOSH PC Companion Agent v3.0 (Windows / macOS / Linux)
+// Run: node tosh-pc-agent.mjs --server="https://..." --pair="pc-..." --token="..." --allow="downloads,documents,desktop"
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -1438,11 +2016,34 @@ function parseArgs() {
       args[raw.slice(2, eq)] = raw.slice(eq + 1);
     }
   }
+  const home = os.homedir();
+  const sandboxDir = path.resolve(args.sandbox || process.env.TOSH_SANDBOX_DIR || path.join(home, 'Downloads', 'TOSH-Workspace'));
+  const allowAliasMap = {
+    downloads: path.join(home, 'Downloads'),
+    documents: path.join(home, 'Documents'),
+    desktop: path.join(home, 'Desktop'),
+    pictures: path.join(home, 'Pictures'),
+    media: path.join(home, 'Pictures'),
+    music: path.join(home, 'Music'),
+    videos: path.join(home, 'Videos'),
+  };
+  const rootSet = new Set([sandboxDir]);
+  const allowRaw = String(args.allow || process.env.TOSH_ALLOW_FOLDERS || '');
+  for (const item of allowRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+    if (Object.hasOwn(allowAliasMap, item)) {
+      rootSet.add(path.resolve(allowAliasMap[item]));
+    }
+  }
+  const customRaw = String(args.folders || process.env.TOSH_ALLOWED_FOLDERS || '');
+  for (const item of customRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
+    rootSet.add(path.resolve(item));
+  }
   return {
     server: (args.server || process.env.TOSH_SERVER_URL || 'http://localhost:3000').replace(/\\/$/, ''),
     pairId: args.pair || process.env.TOSH_PAIR_ID || '',
     token: args.token || process.env.TOSH_BRIDGE_TOKEN || '',
-    sandboxDir: path.resolve(args.sandbox || process.env.TOSH_SANDBOX_DIR || path.join(os.homedir(), 'Downloads', 'TOSH-Workspace')),
+    sandboxDir,
+    allowedRoots: Array.from(rootSet),
   };
 }
 
@@ -1455,9 +2056,36 @@ if (!cfg.pairId || !cfg.token) {
 const platform = os.platform();
 const hostname = os.hostname();
 
+function isInsideRoot(candidatePath, rootDir) {
+  const resolved = path.resolve(candidatePath);
+  const root = path.resolve(rootDir);
+  return resolved === root || resolved.startsWith(root + path.sep);
+}
+
+async function resolveInsideAllowed(targetPath) {
+  const candidate = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(cfg.sandboxDir, targetPath);
+  const matchingRoot = cfg.allowedRoots.find((r) => isInsideRoot(candidate, r));
+  if (!matchingRoot) {
+    throw new Error('Blocked path outside permitted TOSH folders.');
+  }
+  try {
+    const realRoot = await fs.realpath(matchingRoot);
+    const parent = path.dirname(candidate);
+    const realParent = await fs.realpath(parent).catch(() => null);
+    if (realParent && !isInsideRoot(realParent, realRoot)) {
+      throw new Error('Blocked symlink traversal outside permitted folders.');
+    }
+  } catch (err) {
+    if (err && err.message && err.message.startsWith('Blocked')) throw err;
+  }
+  return candidate;
+}
+
 function resolveInsideSandbox(relTarget) {
   const resolved = path.resolve(cfg.sandboxDir, relTarget);
-  if (resolved !== cfg.sandboxDir && !resolved.startsWith(cfg.sandboxDir + path.sep)) {
+  if (!isInsideRoot(resolved, cfg.sandboxDir)) {
     throw new Error('Blocked path outside sandbox directory.');
   }
   return resolved;
@@ -1465,7 +2093,7 @@ function resolveInsideSandbox(relTarget) {
 
 async function runSafe(bin, args) {
   try {
-    const res = await execFileAsync(bin, args, { timeout: 8000, windowsHide: true });
+    const res = await execFileAsync(bin, args, { timeout: 10000, windowsHide: true });
     return { ok: true, stdout: (res.stdout || '').trim() };
   } catch (err) {
     return { ok: false, error: err?.stderr?.trim() || err?.message || 'command failed' };
@@ -1580,7 +2208,7 @@ if ($val -and $val.Data.Length -ge 24) {
     const r = await runPowerShell(ps);
     if (r.ok) return { ok: true, note: \`nightShift=\${enabled}\` };
     await runSafe('explorer.exe', ['ms-settings:nightlight']);
-    return { ok: false, note: \`opened Night Light settings (state uninitialized)\` };
+    return { ok: false, note: 'opened Night Light settings (state uninitialized)' };
   }
   if (platform === 'linux') {
     const r = await runSafe('gsettings', ['set', 'org.gnome.settings-daemon.plugins.color', 'night-light-enabled', enabled ? 'true' : 'false']);
@@ -1612,16 +2240,61 @@ async function setDoNotDisturb(enabled) {
 
 async function setWifi(enabled) {
   if (platform === 'win32') {
+    // 1) Try WinRT Radio API first — works in standard user context without UAC Admin on Windows 10/11
+    const state = enabled ? 'On' : 'Off';
+    const winrtPs = \`
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]
+Function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$wf = $radios | Where-Object { $_.Kind -eq 'WiFi' }
+if ($wf) {
+  $okCount = 0
+  foreach ($r in $wf) {
+    $res = Await ($r.SetStateAsync('\${state}')) ([Windows.Devices.Radios.RadioAccessStatus])
+    if ($res -eq 'Allowed') { $okCount++ }
+  }
+  if ($okCount -gt 0) { 'ok' } else { exit 2 }
+} else { exit 1 }
+\`;
+    const rWinRt = await runPowerShell(winrtPs);
+    if (rWinRt.ok) return { ok: true, note: \`wifi=\${enabled}\` };
+
+    // 2) Detect exact WLAN interface name via netsh and try NetAdapter / netsh
+    let ifaceName = 'Wi-Fi';
+    const wlanShow = await runSafe('netsh', ['wlan', 'show', 'interfaces']);
+    if (wlanShow.ok && wlanShow.stdout) {
+      const m = wlanShow.stdout.match(/^\\s*Name\\s*:\\s*(.+)$/mi);
+      if (m && m[1]) ifaceName = m[1].trim();
+    }
+    const rNetsh = await runSafe('netsh', ['interface', 'set', 'interface', \`name=\${ifaceName}\`, \`admin=\${enabled ? 'enabled' : 'disabled'}\`]);
+    if (rNetsh.ok) return { ok: true, note: \`wifi=\${enabled} (\${ifaceName})\` };
+
     const action = enabled ? 'Enable-NetAdapter -Confirm:$false' : 'Disable-NetAdapter -Confirm:$false';
-    const r1 = await runPowerShell(\`Get-NetAdapter | Where-Object { $_.Name -match 'Wi-?Fi|Wireless' -or $_.InterfaceDescription -match 'Wireless|Wi-?Fi|802\\.11' } | \${action}\`);
-    if (r1.ok) return { ok: true, note: \`wifi=\${enabled}\` };
-    const r2 = await runSafe('netsh', ['interface', 'set', 'interface', 'name=Wi-Fi', \`admin=\${enabled ? 'enabled' : 'disabled'}\`]);
-    if (r2.ok) return { ok: true, note: \`wifi=\${enabled}\` };
-    return { ok: false, note: 'wifi toggle requires Administrator terminal on Windows' };
+    const rPs = await runPowerShell(\`Get-NetAdapter | Where-Object { $_.Name -match 'Wi-?Fi|WLAN|Wireless' -or $_.InterfaceDescription -match 'Wireless|Wi-?Fi|802\\.11' } | \${action}\`);
+    if (rPs.ok) return { ok: true, note: \`wifi=\${enabled}\` };
+
+    // 3) Fallback: open Windows Wi-Fi quick settings if user lacks WinRT/Admin radio privilege
+    await runSafe('explorer.exe', ['ms-settings:network-wifi']);
+    return { ok: false, note: 'Opened Windows Wi-Fi settings (programmatic Wi-Fi toggle requires WinRT access or Admin)' };
   }
   if (platform === 'darwin') {
-    const r = await runSafe('networksetup', ['-setairportpower', 'en0', enabled ? 'on' : 'off']);
-    return { ok: r.ok, note: \`wifi=\${enabled}\` };
+    let wifiDev = 'en0';
+    const ports = await runSafe('networksetup', ['-listallhardwareports']);
+    if (ports.ok && ports.stdout) {
+      const m = ports.stdout.match(/Hardware Port:\\s*(?:Wi-Fi|AirPort)[\\s\\S]*?Device:\\s*(\\S+)/i);
+      if (m && m[1]) wifiDev = m[1];
+    }
+    const r = await runSafe('networksetup', ['-setairportpower', wifiDev, enabled ? 'on' : 'off']);
+    return { ok: r.ok, note: \`wifi=\${enabled} (\${wifiDev})\` };
   }
   if (platform === 'linux') {
     const r = await runSafe('nmcli', ['radio', 'wifi', enabled ? 'on' : 'off']);
@@ -1690,6 +2363,21 @@ async function setPowerMode(mode) {
   return { ok: true, note: \`powerMode=\${mode} synced\` };
 }
 
+async function openUriOrApp(uri) {
+  const clean = String(uri || '').trim();
+  if (!clean) return { ok: false, note: 'empty target' };
+  if (platform === 'win32') {
+    await runSafe('explorer.exe', [clean]);
+    return { ok: true, note: 'launched on Windows' };
+  }
+  if (platform === 'darwin') {
+    const r = await runSafe('open', [clean]);
+    return { ok: r.ok, note: 'launched on macOS' };
+  }
+  const r = await runSafe('xdg-open', [clean]);
+  return { ok: r.ok, note: 'launched on Linux' };
+}
+
 async function openActiveWindow(winId) {
   if (platform === 'darwin') {
     const appMapDarwin = {
@@ -1700,6 +2388,8 @@ async function openActiveWindow(winId) {
       mail: 'Mail',
       calendar: 'Calendar',
       media: 'Music',
+      notes: 'Notes',
+      calculator: 'Calculator',
     };
     const appName = Object.hasOwn(appMapDarwin, winId) ? appMapDarwin[winId] : null;
     if (!appName) return { ok: false, note: 'unknown app window' };
@@ -1707,10 +2397,23 @@ async function openActiveWindow(winId) {
     return { ok: r.ok, note: \`opened \${appName}\` };
   }
   if (platform === 'win32') {
+    if (winId === 'terminal') {
+      const wt = await runSafe('cmd.exe', ['/c', 'start', '', 'wt.exe']);
+      if (wt.ok) return { ok: true, note: 'opened Windows Terminal' };
+      const ps = await runSafe('cmd.exe', ['/c', 'start', '', 'powershell.exe']);
+      return { ok: ps.ok, note: 'opened PowerShell' };
+    }
+    if (winId === 'calculator') {
+      const r = await runSafe('calc.exe', []);
+      return { ok: true, note: \`opened calculator\${r.ok ? '' : ''}\` };
+    }
+    if (winId === 'notepad' || winId === 'notes') {
+      const r = await runSafe('notepad.exe', []);
+      return { ok: true, note: \`opened notepad\${r.ok ? '' : ''}\` };
+    }
     const targets = {
       settings: ['explorer.exe', ['ms-settings:']],
       files: ['explorer.exe', [cfg.sandboxDir]],
-      terminal: ['powershell.exe', ['-NoExit']],
       browser: ['explorer.exe', ['https://www.google.com']],
       mail: ['explorer.exe', ['mailto:']],
       calendar: ['explorer.exe', ['outlookcal:']],
@@ -1718,15 +2421,8 @@ async function openActiveWindow(winId) {
     };
     if (!Object.hasOwn(targets, winId)) return { ok: false, note: 'unknown app window' };
     const [bin, args] = targets[winId];
-    if (winId === 'terminal') {
-      const wt = await runSafe('cmd.exe', ['/c', 'start', '', 'wt.exe']);
-      if (wt.ok) return { ok: true, note: 'opened Windows Terminal' };
-      const ps = await runSafe('cmd.exe', ['/c', 'start', '', 'powershell.exe']);
-      return { ok: ps.ok, note: 'opened PowerShell' };
-    }
-    const r = await runSafe(bin, args);
-    // explorer.exe often exits with code 1 even after successfully launching URI/folder
-    return { ok: true, note: \`opened \${winId}\${r.ok ? '' : ' (launched)'}\` };
+    await runSafe(bin, args);
+    return { ok: true, note: \`opened \${winId}\` };
   }
   if (platform === 'linux') {
     const targets = {
@@ -1735,6 +2431,7 @@ async function openActiveWindow(winId) {
       terminal: ['x-terminal-emulator', []],
       browser: ['xdg-open', ['https://www.google.com']],
       mail: ['xdg-open', ['mailto:']],
+      calculator: ['gnome-calculator', []],
     };
     if (!Object.hasOwn(targets, winId)) return { ok: false, note: 'unknown app window' };
     const [bin, args] = targets[winId];
@@ -1781,23 +2478,107 @@ async function applySettings(p) {
   };
 }
 
+function inferCat(name) {
+  const ext = path.extname(name).toLowerCase().slice(1);
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) return 'image';
+  if (['ts', 'tsx', 'js', 'mjs', 'py', 'json', 'css', 'html', 'sh', 'cmd', 'ps1'].includes(ext)) return 'code';
+  if (['zip', 'pkg', 'dmg', 'tar', 'gz', 'rar', '7z', 'exe', 'msi'].includes(ext)) return 'archive';
+  if (['csv', 'xlsx', 'xls'].includes(ext)) return 'spreadsheet';
+  if (['mp3', 'wav', 'm4a', 'flac', 'ogg'].includes(ext)) return 'audio';
+  return 'document';
+}
+
+function isTextExt(name) {
+  const ext = path.extname(name).toLowerCase().slice(1);
+  return ['txt', 'md', 'json', 'csv', 'log', 'ts', 'tsx', 'js', 'mjs', 'py', 'css', 'html', 'xml', 'yml', 'yaml', 'ini', 'sh', 'cmd', 'ps1'].includes(ext);
+}
+
+function mapRootToFolder(rootDir) {
+  const base = path.basename(rootDir).toLowerCase();
+  if (base === 'downloads' || base === 'tosh-workspace') return 'Downloads';
+  if (base === 'desktop') return 'Desktop';
+  if (base === 'documents') return 'Documents';
+  if (base === 'pictures' || base === 'music' || base === 'videos') return 'Media';
+  return 'Projects';
+}
+
+async function scanAllowedFiles() {
+  const discovered = [];
+  const skipDirs = new Set(['node_modules', '.git', '$recycle.bin', 'system volume information', '__pycache__']);
+
+  for (const root of cfg.allowedRoots) {
+    try {
+      await fs.access(root);
+    } catch {
+      continue;
+    }
+    const mappedFolder = mapRootToFolder(root);
+    const rootLabel = path.basename(root);
+
+    async function walk(dir, depth, relSub) {
+      if (discovered.length >= 120) return;
+      let entries = [];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (discovered.length >= 120) break;
+        if (ent.name.startsWith('.') || skipDirs.has(ent.name.toLowerCase())) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (depth < 1) {
+            await walk(full, depth + 1, relSub ? \`\${relSub}/\${ent.name}\` : ent.name);
+          }
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        try {
+          const st = await fs.stat(full);
+          let previewText = \`PC file in \${full}\`;
+          if (isTextExt(ent.name) && st.size <= 32768) {
+            previewText = (await fs.readFile(full, 'utf8')).slice(0, 1200);
+          }
+          discovered.push({
+            id: \`pc-\${Buffer.from(full).toString('base64url').slice(-16)}\`,
+            name: ent.name,
+            folder: mappedFolder,
+            subPath: relSub || (rootLabel === 'TOSH-Workspace' ? 'TOSH-Workspace' : undefined),
+            category: inferCat(ent.name),
+            sizeBytes: st.size,
+            modifiedAt: new Date(st.mtimeMs).toISOString().slice(0, 16).replace('T', ' '),
+            previewText,
+            source: 'pc',
+            pcPath: full,
+          });
+        } catch {
+          // Ignore unreadable individual file
+        }
+      }
+    }
+    await walk(root, 0, '');
+  }
+  return discovered;
+}
+
 async function handleControlApp(p) {
   const appId = String(p.appId || '');
   const cmd = String(p.command || '');
 
   if (appId === 'media') {
     if (platform === 'win32') {
-      const vk = cmd === 'next_track' ? 176 : 179;
+      const vk = cmd === 'next_track' ? 176 : cmd === 'previous_track' ? 177 : cmd === 'mute' ? 173 : 179;
       const r = await runPowerShell(\`(New-Object -ComObject WScript.Shell).SendKeys([char]\${vk})\`);
       return { ok: r.ok, summary: \`PC Media: \${cmd}\` };
     }
     if (platform === 'darwin') {
-      const appleCmd = cmd === 'next_track' ? 'next track' : cmd === 'pause' ? 'pause' : 'playpause';
+      const appleCmd = cmd === 'next_track' ? 'next track' : cmd === 'previous_track' ? 'previous track' : cmd === 'pause' ? 'pause' : 'playpause';
       const r = await runSafe('osascript', ['-e', \`tell application "Music" to \${appleCmd}\`]);
       return { ok: r.ok, summary: \`Mac Media: \${cmd}\` };
     }
     if (platform === 'linux') {
-      const playerCmd = cmd === 'next_track' ? 'next' : cmd === 'pause' ? 'pause' : 'play-pause';
+      const playerCmd = cmd === 'next_track' ? 'next' : cmd === 'previous_track' ? 'previous' : cmd === 'pause' ? 'pause' : 'play-pause';
       const r = await runSafe('playerctl', [playerCmd]);
       return { ok: r.ok, summary: \`Linux Media: \${cmd}\` };
     }
@@ -1808,26 +2589,133 @@ async function handleControlApp(p) {
     const subject = encodeURIComponent(String(p.subject || ''));
     const body = encodeURIComponent(String(p.body || ''));
     const mailto = \`mailto:\${encodeURIComponent(to)}?subject=\${subject}&body=\${body}\`;
-    if (platform === 'win32') await runSafe('explorer.exe', [mailto]);
-    else if (platform === 'darwin') await runSafe('open', [mailto]);
-    else await runSafe('xdg-open', [mailto]);
+    await openUriOrApp(mailto);
     return { ok: true, summary: \`Opened mail draft\${to ? ' to ' + to : ''}\` };
   }
 
   if (appId === 'terminal' && cmd === 'run_shell') {
+    const rawCmd = String(p.body || 'status').trim();
+    const lower = rawCmd.toLowerCase();
     const memFreeGb = (os.freemem() / 1024 / 1024 / 1024).toFixed(1);
     const memTotalGb = (os.totalmem() / 1024 / 1024 / 1024).toFixed(1);
-    return {
-      ok: true,
-      summary: \`Host \${hostname} (\${platform} \${os.release()}): \${memFreeGb}/\${memTotalGb} GB free RAM, \${os.cpus().length} CPUs\`,
-    };
+    const uptimeMin = Math.round(os.uptime() / 60);
+    const user = os.userInfo().username;
+    const cpus = os.cpus();
+
+    if (lower === 'ls' || lower.startsWith('ls ') || lower === 'dir' || lower.startsWith('dir ')) {
+      const files = await scanAllowedFiles();
+      const lines = files.slice(0, 20).map((f) => \`[\${f.folder}] \${f.name} (\${f.sizeBytes} B)\`);
+      return {
+        ok: true,
+        summary: \`Listed \${files.length} permitted PC file(s)\`,
+        output: lines.length ? lines.join('\\n') : \`No files found in permitted folders (\${cfg.allowedRoots.join(', ')})\`,
+        data: { type: 'files_list', files },
+      };
+    }
+    if (lower === 'ip' || lower === 'ipconfig' || lower === 'ifconfig') {
+      const nets = os.networkInterfaces();
+      const addrs = [];
+      for (const [ifName, list] of Object.entries(nets)) {
+        for (const info of list || []) {
+          if (!info.internal && info.family === 'IPv4') {
+            addrs.push(\`\${ifName}: \${info.address}\`);
+          }
+        }
+      }
+      const out = addrs.length ? addrs.join('\\n') : 'No active external IPv4 interface';
+      return { ok: true, summary: \`Network interfaces on \${hostname}\`, output: out };
+    }
+    if (lower === 'pwd') {
+      return { ok: true, summary: cfg.sandboxDir, output: \`Permitted folders:\\n\${cfg.allowedRoots.join('\\n')}\` };
+    }
+    if (lower === 'whoami') {
+      return { ok: true, summary: \`\${user}@\${hostname}\`, output: \`\${user}@\${hostname} (\${platform} \${os.arch()})\` };
+    }
+    if (lower.startsWith('cat ') || lower.startsWith('read ')) {
+      const queryName = rawCmd.slice(rawCmd.indexOf(' ') + 1).trim();
+      const files = await scanAllowedFiles();
+      const match = files.find((f) => f.name.toLowerCase() === queryName.toLowerCase() || f.pcPath === queryName);
+      if (!match) {
+        return { ok: false, summary: \`File not found in permitted folders: \${queryName}\`, output: \`File "\${queryName}" not found inside permitted roots.\` };
+      }
+      const safePath = await resolveInsideAllowed(match.pcPath);
+      const txt = isTextExt(match.name) ? (await fs.readFile(safePath, 'utf8')).slice(0, 3500) : \`[Binary file: \${match.name}, \${match.sizeBytes} bytes]\`;
+      return {
+        ok: true,
+        summary: \`Read \${match.name}\`,
+        output: txt,
+        data: { type: 'file_content', name: match.name, pcPath: match.pcPath, content: txt },
+      };
+    }
+
+    const summary = \`Host \${hostname} (\${platform} \${os.release()}): \${memFreeGb}/\${memTotalGb} GB free RAM, \${cpus.length} CPUs, uptime \${uptimeMin}m\`;
+    const detail = [
+      summary,
+      \`CPU: \${cpus[0]?.model || 'Unknown'}\`,
+      \`User: \${user} · Arch: \${os.arch()}\`,
+      \`Permitted folders (\${cfg.allowedRoots.length}): \${cfg.allowedRoots.join(', ')}\`,
+    ].join('\\n');
+    return { ok: true, summary, output: detail };
   }
 
   return { ok: true, summary: \`PC synced: \${appId} (\${cmd})\` };
 }
 
+async function handleLaunchShortcut(p) {
+  const act = String(p.action || '');
+  const target = String(p.target || '').trim();
+  const url = String(p.url || '').trim();
+  if (act === 'open_app') {
+    const res = await openActiveWindow(target.toLowerCase());
+    return { ok: res.ok, summary: \`PC: \${res.note}\` };
+  }
+  if (url && /^https?:|^mailto:|^tel:|^sms:/i.test(url)) {
+    await openUriOrApp(url);
+    return { ok: true, summary: \`PC opened \${act}: \${target}\` };
+  }
+  return { ok: true, summary: \`PC synced shortcut: \${act}\` };
+}
+
 async function handleOrganizeFiles(p) {
   await fs.mkdir(cfg.sandboxDir, { recursive: true });
+  if (p.action === 'scan_files') {
+    const files = await scanAllowedFiles();
+    return {
+      ok: true,
+      summary: \`Scanned \${files.length} file(s) across \${cfg.allowedRoots.length} permitted folder(s)\`,
+      output: files.slice(0, 12).map((f) => \`[\${f.folder}] \${f.name}\`).join(', '),
+      data: { type: 'files_list', files },
+    };
+  }
+  if (p.action === 'read_file') {
+    const files = await scanAllowedFiles();
+    const q = String(p.fileName || '').toLowerCase();
+    const match = files.find((f) => f.id === p.fileId || f.name.toLowerCase() === q || (p.pcPath && f.pcPath === p.pcPath));
+    if (!match) {
+      return { ok: false, summary: \`File not found in permitted PC folders\` };
+    }
+    const safePath = await resolveInsideAllowed(match.pcPath);
+    const content = isTextExt(match.name)
+      ? (await fs.readFile(safePath, 'utf8')).slice(0, 3500)
+      : \`Binary file (\${match.sizeBytes} bytes)\`;
+    return {
+      ok: true,
+      summary: \`Read \${match.name} from PC\`,
+      output: content,
+      data: { type: 'file_content', name: match.name, pcPath: match.pcPath, content },
+    };
+  }
+  if (p.action === 'open_file') {
+    const files = await scanAllowedFiles();
+    const q = String(p.fileName || '').toLowerCase();
+    const match = files.find((f) => f.id === p.fileId || f.name.toLowerCase() === q || (p.pcPath && f.pcPath === p.pcPath));
+    if (!match) {
+      return { ok: false, summary: 'File not found in permitted PC folders' };
+    }
+    const safePath = await resolveInsideAllowed(match.pcPath);
+    await openUriOrApp(safePath);
+    return { ok: true, summary: \`Opened \${match.name} on PC\` };
+  }
   if (p.action === 'create_file' && typeof p.fileName === 'string') {
     const folder = typeof p.folder === 'string' ? p.folder : 'Documents';
     const safeName = path.basename(p.fileName);
@@ -1867,18 +2755,29 @@ async function executeAction(action) {
   }
   if (action.tool === 'organize_files') {
     const res = await handleOrganizeFiles(action.payload || {});
-    return { id: action.id, ok: res.ok, summary: res.summary };
+    return { id: action.id, ok: res.ok, summary: res.summary, output: res.output, data: res.data };
   }
   if (action.tool === 'control_app') {
     const res = await handleControlApp(action.payload || {});
+    return { id: action.id, ok: res.ok, summary: res.summary, output: res.output, data: res.data };
+  }
+  if (action.tool === 'launch_shortcut_action') {
+    const res = await handleLaunchShortcut(action.payload || {});
     return { id: action.id, ok: res.ok, summary: res.summary };
+  }
+  if (action.tool === 'manage_notes' && action.payload && action.payload.title) {
+    await fs.mkdir(resolveInsideSandbox('Notes'), { recursive: true });
+    const safeTitle = path.basename(String(action.payload.title).replace(/[^a-zA-Z0-9._ -]/g, '_')) || 'Note';
+    await fs.writeFile(resolveInsideSandbox(path.join('Notes', \`\${safeTitle}.txt\`)), String(action.payload.content || ''), 'utf8');
+    return { id: action.id, ok: true, summary: \`Saved note "\${safeTitle}.txt" on PC\` };
   }
   return { id: action.id, ok: true, summary: \`PC acknowledged: \${action.summary}\` };
 }
 
 async function pollLoop() {
   try {
-    const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}&platform=\${encodeURIComponent(platform)}&hostname=\${encodeURIComponent(hostname)}\`;
+    const foldersParam = cfg.allowedRoots.join('|');
+    const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}&platform=\${encodeURIComponent(platform)}&hostname=\${encodeURIComponent(hostname)}&folders=\${encodeURIComponent(foldersParam)}\`;
     const res = await fetch(url, {
       headers: { Authorization: \`Bearer \${cfg.token}\` },
     });
@@ -1911,8 +2810,8 @@ async function pollLoop() {
   setTimeout(pollLoop, 1200);
 }
 
-console.log(\`TOSH PC Companion Agent v2.0 online (\${hostname} · \${platform})\`);
-console.log(\`Sandboxed file workspace: \${cfg.sandboxDir}\`);
+console.log(\`TOSH PC Companion Agent v3.0 online (\${hostname} · \${platform})\`);
+console.log(\`Permitted folders: \${cfg.allowedRoots.join(', ')}\`);
 pollLoop();
 `;
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');

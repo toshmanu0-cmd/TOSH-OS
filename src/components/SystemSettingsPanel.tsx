@@ -294,6 +294,21 @@ export function SystemSettingsPanel({
             </button>
           </div>
 
+          {deviceTarget === 'pc' && bridgeStatus?.recentExecutions && bridgeStatus.recentExecutions[0] && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-[11px] ${
+                bridgeStatus.recentExecutions[0].ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              <span className="font-mono font-semibold mr-1.5">
+                {bridgeStatus.recentExecutions[0].ok ? 'PC OK' : 'PC NOTICE'}
+              </span>
+              {bridgeStatus.recentExecutions[0].summary}
+            </div>
+          )}
+
           <div className="border-t border-slate-200 pt-4 space-y-2 dark:border-white/10">
             <p className="text-sm font-medium text-slate-900 dark:text-white">Power Profile</p>
             <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/[0.06]">

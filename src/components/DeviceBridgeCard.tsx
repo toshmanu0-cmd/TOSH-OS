@@ -3,12 +3,14 @@ import {
   Check,
   Copy,
   Download,
+  FolderCheck,
   Laptop,
   Link2,
   Play,
   Smartphone,
   Unplug,
 } from 'lucide-react';
+import { VirtualFile } from '../types/tosh';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export interface BridgePairingState {
@@ -21,8 +23,17 @@ export interface BridgeStatusInfo {
   lastSeen?: string;
   agentPlatform?: string;
   agentHostname?: string;
+  allowedFolders?: string[];
+  pcFiles?: VirtualFile[];
   pendingCount: number;
-  recentExecutions: Array<{ id: string; summary: string; ok: boolean; at: string }>;
+  recentExecutions: Array<{
+    id: string;
+    summary: string;
+    ok: boolean;
+    at: string;
+    output?: string;
+    data?: Record<string, unknown>;
+  }>;
 }
 
 export interface PhoneBridgeConfig {
@@ -41,6 +52,13 @@ interface DeviceBridgeCardProps {
   onTestPhoneShortcut: () => void;
 }
 
+const FOLDER_OPTIONS = [
+  { id: 'downloads', label: 'Downloads' },
+  { id: 'documents', label: 'Documents' },
+  { id: 'desktop', label: 'Desktop' },
+  { id: 'pictures', label: 'Pictures' },
+] as const;
+
 export function DeviceBridgeCard({
   pairing,
   bridgeStatus,
@@ -52,13 +70,22 @@ export function DeviceBridgeCard({
 }: DeviceBridgeCardProps) {
   const [busy, setBusy] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [allowedAliases, setAllowedAliases] = useState<string[]>(['downloads', 'documents', 'desktop']);
 
   const serverOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 
+  const allowFlag = allowedAliases.length > 0 ? ` --allow="${allowedAliases.join(',')}"` : '';
+
   const runCommand = pairing
-    ? `node tosh-pc-agent.mjs --server="${serverOrigin}" --pair="${pairing.pairId}" --token="${pairing.token}"`
+    ? `node tosh-pc-agent.mjs --server="${serverOrigin}" --pair="${pairing.pairId}" --token="${pairing.token}"${allowFlag}`
     : '';
+
+  const toggleFolderAlias = (id: string) => {
+    setAllowedAliases((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
 
   const handlePair = async () => {
     setBusy(true);
@@ -81,6 +108,18 @@ export function DeviceBridgeCard({
     const cleanServer = serverOrigin.replace(/[^a-zA-Z0-9:/._-]/g, '');
     const cleanPair = pairing.pairId.replace(/[^a-zA-Z0-9_-]/g, '');
     const cleanToken = pairing.token.replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanAllow = allowedAliases
+      .map((a) => a.replace(/[^a-z]/g, ''))
+      .filter(Boolean)
+      .join(',');
+    const argList = [
+      `'tosh-pc-agent.mjs'`,
+      `'--server=${cleanServer}'`,
+      `'--pair=${cleanPair}'`,
+      `'--token=${cleanToken}'`,
+      ...(cleanAllow ? [`'--allow=${cleanAllow}'`] : []),
+    ].join(', ');
+
     const cmdContent = [
       '@echo off',
       'cd /d "%~dp0"',
@@ -95,7 +134,7 @@ export function DeviceBridgeCard({
       '  pause',
       '  exit /b 1',
       ')',
-      `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList @('tosh-pc-agent.mjs', '--server=${cleanServer}', '--pair=${cleanPair}', '--token=${cleanToken}')"`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList @(${argList})"`,
       '',
     ].join('\r\n');
 
@@ -118,7 +157,7 @@ export function DeviceBridgeCard({
             Native Device Bridge (Real PC & Phone Control)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Pair a lightweight PC Companion Agent for real desktop control (even remotely from your phone), and enable Mobile PWA + Shortcuts / Tasker bridges on your phone.
+            Pair a lightweight PC Companion Agent for real desktop control, Wi-Fi/Bluetooth toggles, permitted folder access, and terminal diagnostics—even remotely from your phone.
           </p>
         </div>
         <PWAInstallButton />
@@ -152,7 +191,7 @@ export function DeviceBridgeCard({
           </div>
 
           <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-            Executes real volume, brightness, dark mode, screen lock, app launch, and sandboxed folder organization on Windows, macOS, or Linux—even when commanded from your phone.
+            Executes real volume, brightness, Wi-Fi, Bluetooth, dark mode, screen lock, app launch, terminal diagnostics, and permitted folder file operations on Windows, macOS, or Linux.
           </p>
 
           {!pairing ? (
@@ -167,6 +206,34 @@ export function DeviceBridgeCard({
             </button>
           ) : (
             <div className="space-y-3">
+              {/* Permitted PC Folders selector */}
+              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2 dark:border-white/10 dark:bg-[#0B0D11]">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                  <FolderCheck className="h-3.5 w-3.5 text-amber-500" />
+                  <span>Permitted PC Folders (included in launcher)</span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {FOLDER_OPTIONS.map((f) => {
+                    const checked = allowedAliases.includes(f.id);
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => toggleFolderAlias(f.id)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                          checked
+                            ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-400'
+                        }`}
+                      >
+                        {checked ? '✓ ' : '+ '}
+                        {f.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={`/api/bridge/agent.mjs?server=${encodeURIComponent(serverOrigin)}`}
@@ -203,25 +270,31 @@ export function DeviceBridgeCard({
               </div>
 
               <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-launcher.cmd</code>—it starts hidden in the background automatically. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
+                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-launcher.cmd</code>—it starts hidden automatically. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
               </p>
 
               <div className="rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 break-all dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
                 {runCommand}
               </div>
 
+              {bridgeStatus?.allowedFolders && bridgeStatus.allowedFolders.length > 0 && (
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                  Active permitted folders: {bridgeStatus.allowedFolders.join(', ')}
+                </p>
+              )}
+
               {bridgeStatus && bridgeStatus.recentExecutions.length > 0 && (
                 <div className="space-y-1 pt-1">
                   <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                     Recent PC Agent Executions
                   </p>
-                  {bridgeStatus.recentExecutions.slice(0, 3).map((ex) => (
+                  {bridgeStatus.recentExecutions.slice(0, 4).map((ex) => (
                     <div
                       key={ex.id}
-                      className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300"
+                      className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300"
                     >
                       <span className="truncate">{ex.summary}</span>
-                      <span className={ex.ok ? 'text-emerald-500 font-mono' : 'text-amber-500 font-mono'}>
+                      <span className={ex.ok ? 'text-emerald-500 font-mono shrink-0' : 'text-amber-500 font-mono shrink-0'}>
                         {ex.ok ? 'OK' : 'WARN'}
                       </span>
                     </div>

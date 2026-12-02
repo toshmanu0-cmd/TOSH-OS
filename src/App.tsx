@@ -6,7 +6,7 @@ import {
   BridgeStatusInfo,
   PhoneBridgeConfig,
 } from './components/DeviceBridgeCard';
-import { FileOrganizer } from './components/FileOrganizer';
+import { FileOrganizer, LocalFileHandleEntry } from './components/FileOrganizer';
 import { OverviewWorkspace } from './components/OverviewWorkspace';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { ScreenVisionPanel } from './components/ScreenVisionPanel';
@@ -19,10 +19,12 @@ import {
   INITIAL_EVENTS,
   INITIAL_FILES,
   INITIAL_MEDIA,
+  INITIAL_NOTES,
   INITIAL_SETTINGS,
   INITIAL_TASKS,
 } from './data/initialState';
 import {
+  ActionLink,
   AppId,
   AppModule,
   CalendarEvent,
@@ -32,13 +34,21 @@ import {
   ExecutedAction,
   FileFolder,
   MediaTrack,
+  NoteItem,
   PowerMode,
   ScreenSnapshot,
   SystemSettings,
   TaskItem,
+  TimerAlarmItem,
   VirtualFile,
   WorkspaceTab,
 } from './types/tosh';
+import {
+  formatCountdown,
+  inferFileCategory,
+  parseDurationToSeconds,
+  playTimerChime,
+} from './utils/assistantHelpers';
 
 const STORAGE_KEY = 'tosh_os_workspace_v1';
 
@@ -50,8 +60,16 @@ interface PersistedWorkspace {
   emails: EmailMessage[];
   events: CalendarEvent[];
   tasks: TaskItem[];
+  notes: NoteItem[];
   terminalLines: string[];
   actionLog: ExecutedAction[];
+}
+
+function mergeApps(saved?: AppModule[]): AppModule[] {
+  if (!saved || saved.length === 0) return INITIAL_APPS;
+  const existingIds = new Set(saved.map((a) => a.id));
+  const missing = INITIAL_APPS.filter((a) => !existingIds.has(a.id));
+  return missing.length > 0 ? [...saved, ...missing] : saved;
 }
 
 function loadInitialWorkspace(): PersistedWorkspace {
@@ -64,13 +82,13 @@ function loadInitialWorkspace(): PersistedWorkspace {
           deviceTarget: parsed.deviceTarget === 'phone' ? 'phone' : 'pc',
           settingsByDevice: parsed.settingsByDevice,
           files: parsed.files,
-          apps: parsed.apps,
+          apps: mergeApps(parsed.apps),
           emails: parsed.emails || INITIAL_EMAILS,
           events: parsed.events || INITIAL_EVENTS,
           tasks: parsed.tasks || INITIAL_TASKS,
+          notes: parsed.notes || INITIAL_NOTES,
           terminalLines: parsed.terminalLines || [
-            'tosh@workstation:~$ status --all',
-            'core: nominal · radios: online · 7/8 modules authorized',
+            'TOSH Interactive Shell ready. Type "help" for commands.',
           ],
           actionLog: parsed.actionLog || [],
         };
@@ -87,9 +105,9 @@ function loadInitialWorkspace(): PersistedWorkspace {
     emails: INITIAL_EMAILS,
     events: INITIAL_EVENTS,
     tasks: INITIAL_TASKS,
+    notes: INITIAL_NOTES,
     terminalLines: [
-      'tosh@workstation:~$ status --all',
-      'core: nominal · radios: online · 7/8 modules authorized',
+      'TOSH Interactive Shell ready. Type "help" for commands.',
     ],
     actionLog: [],
   };
@@ -124,6 +142,8 @@ export default function App() {
   const [emails, setEmails] = useState<EmailMessage[]>(initial.emails);
   const [events, setEvents] = useState<CalendarEvent[]>(initial.events);
   const [tasks, setTasks] = useState<TaskItem[]>(initial.tasks);
+  const [notes, setNotes] = useState<NoteItem[]>(initial.notes);
+  const [timers, setTimers] = useState<TimerAlarmItem[]>([]);
   const [mediaTracks] = useState<MediaTrack[]>(INITIAL_MEDIA);
   const [activeTrackIndex, setActiveTrackIndex] = useState(0);
   const [isMediaPlaying, setIsMediaPlaying] = useState(false);
@@ -163,8 +183,12 @@ export default function App() {
   const speakAnimRef = useRef<number>(0);
   const bridgePatchQueueRef = useRef<Record<string, unknown>>({});
   const bridgePatchTimerRef = useRef<number | null>(null);
+  const localFileHandlesRef = useRef<Map<string, LocalFileHandleEntry>>(new Map());
+  const localRootHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
+  const seenBridgeExecIdsRef = useRef<Set<string>>(new Set());
 
   const activeSettings = settingsByDevice[deviceTarget];
+  const filesAuthorized = apps.find((a) => a.id === 'files')?.authorized ?? true;
 
   useEffect(() => {
     try {
@@ -190,38 +214,70 @@ export default function App() {
         );
         if (!res.ok) return;
         const data = await parseApiJson<BridgeStatusInfo>(res);
-        if (!cancelled) setBridgeStatus(data);
+        if (cancelled) return;
+        setBridgeStatus(data);
+
+        // Append newly arrived PC execution outputs to the interactive terminal buffer
+        if (Array.isArray(data.recentExecutions)) {
+          const fresh = [...data.recentExecutions]
+            .reverse()
+            .filter((ex) => !seenBridgeExecIdsRef.current.has(ex.id));
+          if (fresh.length > 0) {
+            const newLines: string[] = [];
+            for (const ex of fresh) {
+              seenBridgeExecIdsRef.current.add(ex.id);
+              if (ex.output || !ex.ok || ex.summary.startsWith('Host ') || ex.summary.startsWith('Network ')) {
+                newLines.push(`${ex.ok ? '[pc]' : '[warn]'} ${ex.summary}`);
+                if (ex.output) {
+                  newLines.push(ex.output);
+                }
+              }
+            }
+            if (newLines.length > 0) {
+              setTerminalLines((prev) => [...prev, ...newLines].slice(-120));
+            }
+          }
+        }
+
+        // Sync permitted PC files if Files module is authorized
+        if (filesAuthorized && Array.isArray(data.pcFiles) && data.pcFiles.length > 0) {
+          setFiles((prev) => {
+            const nonPc = prev.filter((f) => f.source !== 'pc');
+            return [...data.pcFiles!, ...nonPc];
+          });
+        }
       } catch {
         // Ignore transient poll errors
       }
     };
     void pollStatus();
-    const id = setInterval(() => void pollStatus(), 4000);
+    const id = setInterval(() => void pollStatus(), 3000);
     return () => {
       cancelled = true;
       clearInterval(id);
     };
-  }, [pairing]);
+  }, [filesAuthorized, pairing]);
 
-  // Persist state
+  // Persist state (avoid persisting massive raw binary/object URLs if needed; keep clean metadata)
   useEffect(() => {
     try {
       const payload: PersistedWorkspace = {
         deviceTarget,
         settingsByDevice,
-        files,
+        files: files.filter((f) => f.source !== 'local').slice(0, 120),
         apps,
         emails,
         events,
         tasks,
-        terminalLines,
+        notes,
+        terminalLines: terminalLines.slice(-80),
         actionLog,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, terminalLines, actionLog]);
+  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, notes, terminalLines, actionLog]);
 
   // Sync Tailwind .dark class on <html>
   useEffect(() => {
@@ -482,10 +538,11 @@ export default function App() {
                 id: `f-${Date.now()}`,
                 name: p.fileName as string,
                 folder,
-                category: 'document',
+                category: inferFileCategory(p.fileName as string),
                 sizeBytes: Math.max(256, content.length * 2),
                 modifiedAt: nowStamp,
                 previewText: content || 'Created by TOSH.',
+                content,
               },
               ...prev,
             ]);
@@ -493,6 +550,110 @@ export default function App() {
             setFiles((prev) => prev.filter((f) => f.id !== p.deleteFileId));
           }
           updateSettings({ activeWindow: 'files' });
+        } else if (act.tool === 'manage_timer_alarm') {
+          const actionType = String(p.action || 'set_timer');
+          const label = String(p.label || (actionType === 'set_alarm' ? 'Alarm' : 'Timer'));
+          if (actionType === 'set_timer') {
+            const totalSeconds = Math.max(
+              1,
+              Math.round(
+                Number(p.hours || 0) * 3600 + Number(p.minutes || 0) * 60 + Number(p.seconds || 0)
+              )
+            );
+            setTimers((prev) => [
+              {
+                id: `tm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                kind: 'timer',
+                label,
+                totalSeconds,
+                remainingSeconds: totalSeconds,
+                running: true,
+                completed: false,
+                createdAt: nowTimeStr(),
+              },
+              ...prev,
+            ]);
+          } else if (actionType === 'set_alarm') {
+            const alarmStr = String(p.alarmTime || '07:00').trim();
+            const m = alarmStr.match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i);
+            let targetSec = 60;
+            if (m) {
+              let hr = Number(m[1]);
+              const min = Number(m[2]);
+              const ampm = m[3]?.toLowerCase();
+              if (ampm === 'pm' && hr < 12) hr += 12;
+              if (ampm === 'am' && hr === 12) hr = 0;
+              const nowDate = new Date();
+              const targetDate = new Date(nowDate);
+              targetDate.setHours(hr, min, 0, 0);
+              if (targetDate.getTime() <= nowDate.getTime()) {
+                targetDate.setDate(targetDate.getDate() + 1);
+              }
+              targetSec = Math.max(1, Math.round((targetDate.getTime() - nowDate.getTime()) / 1000));
+            }
+            setTimers((prev) => [
+              {
+                id: `al-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                kind: 'alarm',
+                label: `${label} (${alarmStr})`,
+                totalSeconds: targetSec,
+                remainingSeconds: targetSec,
+                targetTimeStr: alarmStr,
+                running: true,
+                completed: false,
+                createdAt: nowTimeStr(),
+              },
+              ...prev,
+            ]);
+          } else if (actionType === 'cancel_timer') {
+            const q = String(p.label || '').toLowerCase();
+            setTimers((prev) =>
+              p.timerId
+                ? prev.filter((t) => t.id !== p.timerId)
+                : q
+                ? prev.filter((t) => !t.label.toLowerCase().includes(q))
+                : []
+            );
+          }
+        } else if (act.tool === 'manage_notes') {
+          const actionType = String(p.action || 'create_note');
+          const title = String(p.title || 'Quick Note');
+          const content = String(p.content || '');
+          if (actionType === 'create_note') {
+            setNotes((prev) => [
+              { id: `n-${Date.now()}`, title, content, updatedAt: nowTimeStr() },
+              ...prev,
+            ]);
+          } else if (actionType === 'append_note') {
+            setNotes((prev) => {
+              const idx = prev.findIndex((n) => n.title.toLowerCase().includes(title.toLowerCase()));
+              if (idx < 0) {
+                return [{ id: `n-${Date.now()}`, title, content, updatedAt: nowTimeStr() }, ...prev];
+              }
+              return prev.map((n, i) =>
+                i === idx
+                  ? { ...n, content: `${n.content}\n• ${content}`.trim(), updatedAt: nowTimeStr() }
+                  : n
+              );
+            });
+          } else if (actionType === 'delete_note') {
+            setNotes((prev) =>
+              prev.filter((n) => n.id !== p.noteId && !n.title.toLowerCase().includes(title.toLowerCase()))
+            );
+          }
+          updateSettings({ activeWindow: 'notes' });
+        } else if (act.tool === 'launch_shortcut_action') {
+          const actType = String(p.action || '');
+          const target = String(p.target || '').toLowerCase();
+          if (actType === 'open_app') {
+            if (
+              ['terminal', 'files', 'calendar', 'notes', 'mail', 'media', 'settings', 'browser', 'vision'].includes(
+                target
+              )
+            ) {
+              updateSettings({ activeWindow: target as AppId });
+            }
+          }
         } else if (act.tool === 'control_app') {
           const appId = String(p.appId || '');
           const cmd = String(p.command || '');
@@ -523,7 +684,7 @@ export default function App() {
                   id: `e-${Date.now()}`,
                   title: String(p.subject || 'Scheduled Meeting'),
                   time: String(p.time || '16:00 – 16:30'),
-                  date: '2026-11-21',
+                  date: new Date().toISOString().slice(0, 10),
                   location: String(p.location || 'Workstation'),
                 },
                 ...prev,
@@ -550,6 +711,11 @@ export default function App() {
             else if (cmd === 'next_track') {
               setActiveTrackIndex((i) => (i + 1) % mediaTracks.length);
               setIsMediaPlaying(true);
+            } else if (cmd === 'previous_track') {
+              setActiveTrackIndex((i) => (i - 1 + mediaTracks.length) % mediaTracks.length);
+              setIsMediaPlaying(true);
+            } else if (cmd === 'mute') {
+              updateSettings({ volume: 0 }, deviceTarget, { skipBridgeSync: true });
             } else if (cmd === 'select_track') {
               const q = String(p.trackQuery || '').toLowerCase();
               const idx = mediaTracks.findIndex((tr) => tr.title.toLowerCase().includes(q));
@@ -562,7 +728,7 @@ export default function App() {
             setTerminalLines((prev) => [
               ...prev,
               `tosh@workstation:~$ ${shellCmd}`,
-              `[ok] executed "${shellCmd}" at ${nowTimeStr()}`,
+              ...(pairing ? [`[queued to PC agent] ${shellCmd}`] : [`host: virtual · target: ${deviceTarget} · modules: ${apps.filter((a) => a.authorized).length}/${apps.length} authorized`]),
             ]);
             updateSettings({ activeWindow: 'terminal' });
           }
@@ -600,7 +766,7 @@ export default function App() {
         }).catch(() => {});
       }
     },
-    [deviceTarget, mediaTracks, pairing, phoneBridge.androidWebhookUrl, updateSettings]
+    [apps, deviceTarget, mediaTracks, pairing, phoneBridge.androidWebhookUrl, updateSettings]
   );
 
   const sendCommand = useCallback(
@@ -649,6 +815,9 @@ export default function App() {
               subPath: f.subPath,
               category: f.category,
               sizeBytes: f.sizeBytes,
+              source: f.source,
+              pcPath: f.pcPath,
+              ...(filesAuthorized ? { previewText: (f.content || f.previewText || '').slice(0, 800) } : {}),
             })),
             apps: (overrideApps || apps).map((a) => ({
               id: a.id,
@@ -663,6 +832,13 @@ export default function App() {
               })),
               upcomingEvents: events.slice(0, 4),
               openTasks: tasks.filter((t) => !t.done),
+              notes: notes.slice(0, 8),
+              activeTimers: timers.map((tm) => ({
+                id: tm.id,
+                label: tm.label,
+                remaining: formatCountdown(tm.remainingSeconds),
+                running: tm.running,
+              })),
               currentTrack: mediaTracks[activeTrackIndex]?.title,
             },
             screenFrame: frameToSend || undefined,
@@ -680,6 +856,7 @@ export default function App() {
             pendingPrompt: string;
           }>;
           citations?: Array<{ title: string; uri: string }>;
+          actionLinks?: ActionLink[];
           error?: string;
         }>(res);
 
@@ -700,6 +877,7 @@ export default function App() {
           executedActions: data.executedActions,
           authorizationRequests: data.authorizationRequests,
           citations: data.citations,
+          actionLinks: data.actionLinks,
         };
 
         setTurns((prev) => [...prev, toshTurn]);
@@ -740,11 +918,14 @@ export default function App() {
       emails,
       events,
       files,
+      filesAuthorized,
       inputValue,
       isProcessing,
       mediaTracks,
+      notes,
       speakText,
       tasks,
+      timers,
       turns,
     ]
   );
@@ -1056,6 +1237,271 @@ export default function App() {
     window.location.href = `shortcuts://run-shortcut?name=${name}&input=text&text=${sample}`;
   }, [activeSettings.brightness, activeSettings.volume, phoneBridge.iosShortcutName]);
 
+  // 1-second timer countdown tick + chime
+  useEffect(() => {
+    const hasRunning = timers.some((t) => t.running && !t.completed);
+    if (!hasRunning) return;
+    const interval = window.setInterval(() => {
+      setTimers((prev) =>
+        prev.map((tm) => {
+          if (!tm.running || tm.completed) return tm;
+          const nextSec = tm.remainingSeconds - 1;
+          if (nextSec <= 0) {
+            playTimerChime(activeSettings.volume);
+            void speakText(`${tm.kind === 'alarm' ? 'Alarm' : 'Timer'} finished: ${tm.label}`);
+            return { ...tm, remainingSeconds: 0, running: false, completed: true };
+          }
+          return { ...tm, remainingSeconds: nextSec };
+        })
+      );
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [activeSettings.volume, speakText, timers]);
+
+  const enqueuePcBridgeAction = useCallback(
+    async (action: { tool: string; appId: AppId; summary: string; payload: Record<string, unknown> }) => {
+      if (!pairing) return false;
+      try {
+        const res = await fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(pairing.pairId)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Bridge-Token': pairing.token,
+          },
+          body: JSON.stringify({
+            actions: [{ id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, ...action }],
+          }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [pairing]
+  );
+
+  const runTerminalCommand = useCallback(
+    (rawCmd: string) => {
+      const cmd = rawCmd.trim();
+      if (!cmd) return;
+      const lower = cmd.toLowerCase();
+
+      if (lower === 'clear' || lower === 'cls') {
+        setTerminalLines([]);
+        return;
+      }
+
+      const appendLines = (lines: string[]) => {
+        setTerminalLines((prev) => [...prev, `tosh:~$ ${cmd}`, ...lines].slice(-120));
+      };
+
+      if (lower === 'help' || lower === '?') {
+        appendLines([
+          'Available commands:',
+          '  help              Show this command list',
+          '  status            Show device telemetry, radios, & permissions',
+          '  ls [folder]       List files in workspace / permitted folders',
+          '  cat <filename>    Read text content of a permitted file',
+          '  wifi on|off       Toggle Wi-Fi radio',
+          '  bluetooth on|off  Toggle Bluetooth radio',
+          '  dark on|off       Toggle dark/light mode',
+          '  brightness <n>    Set brightness (15-100)',
+          '  volume <n>        Set volume (0-100)',
+          '  timer <dur> [lbl] Start countdown timer (e.g., timer 5m Tea)',
+          '  sysinfo | ip      Query real paired PC host info',
+          '  scan              Scan permitted PC folders',
+          '  weather <city>    Check live weather via TOSH',
+          '  clear             Clear terminal output',
+        ]);
+        return;
+      }
+
+      if (lower === 'date' || lower === 'time') {
+        appendLines([new Date().toString()]);
+        return;
+      }
+
+      if (lower === 'status') {
+        const authCount = apps.filter((a) => a.authorized).length;
+        appendLines([
+          `target: ${deviceTarget.toUpperCase()} | host: ${bridgeStatus?.connected ? `${bridgeStatus.agentHostname} (${bridgeStatus.agentPlatform})` : 'browser/PWA'}`,
+          `brightness: ${activeSettings.brightness}% | volume: ${activeSettings.volume}% | wifi: ${activeSettings.wifi ? 'ON' : 'OFF'} | bluetooth: ${activeSettings.bluetooth ? 'ON' : 'OFF'} | dnd: ${activeSettings.doNotDisturb ? 'ON' : 'OFF'}`,
+          `modules: ${authCount}/${apps.length} authorized | files: ${files.length} indexed | active timers: ${timers.length}`,
+        ]);
+        return;
+      }
+
+      if (lower === 'ls' || lower.startsWith('ls ') || lower === 'dir' || lower.startsWith('dir ')) {
+        if (!filesAuthorized) {
+          appendLines(['[warn] File Explorer is restricted. Authorize Files in App Vault or Files tab.']);
+          return;
+        }
+        const arg = cmd.slice(cmd.indexOf(' ') + 1).trim();
+        const filterFolder = cmd.includes(' ') && arg ? arg.toLowerCase() : '';
+        const matched = files.filter((f) => !filterFolder || f.folder.toLowerCase().includes(filterFolder));
+        if (matched.length === 0) {
+          appendLines(['(no files matched)']);
+        } else {
+          appendLines(
+            matched.slice(0, 20).map(
+              (f) => `[${f.folder}${f.source && f.source !== 'virtual' ? `:${f.source}` : ''}] ${f.name} (${f.sizeBytes} B)`
+            )
+          );
+        }
+        if (bridgeStatus?.connected && pairing) {
+          void enqueuePcBridgeAction({
+            tool: 'control_app',
+            appId: 'terminal',
+            summary: `PC terminal: ${cmd}`,
+            payload: { appId: 'terminal', command: 'run_shell', body: cmd, targetDevice: 'pc' },
+          });
+        }
+        return;
+      }
+
+      if (lower.startsWith('cat ') || lower.startsWith('read ')) {
+        if (!filesAuthorized) {
+          appendLines(['[warn] File Explorer permission required to read files.']);
+          return;
+        }
+        const fname = cmd.slice(cmd.indexOf(' ') + 1).trim().toLowerCase();
+        const match = files.find((f) => f.name.toLowerCase() === fname || f.name.toLowerCase().includes(fname));
+        if (match) {
+          appendLines([`--- ${match.name} (${match.folder}) ---`, match.content || match.previewText || '[binary file]']);
+        } else if (bridgeStatus?.connected && pairing) {
+          appendLines([`Querying PC agent for "${fname}"...`]);
+          void enqueuePcBridgeAction({
+            tool: 'control_app',
+            appId: 'terminal',
+            summary: `PC terminal: ${cmd}`,
+            payload: { appId: 'terminal', command: 'run_shell', body: cmd, targetDevice: 'pc' },
+          });
+        } else {
+          appendLines([`cat: ${fname}: No such file in permitted workspace`]);
+        }
+        return;
+      }
+
+      if (lower === 'wifi on' || lower === 'wifi off') {
+        const next = lower === 'wifi on';
+        updateSettings({ wifi: next });
+        appendLines([`Wi-Fi set to ${next ? 'ON' : 'OFF'}`]);
+        return;
+      }
+      if (lower === 'bluetooth on' || lower === 'bluetooth off') {
+        const next = lower === 'bluetooth on';
+        updateSettings({ bluetooth: next });
+        appendLines([`Bluetooth set to ${next ? 'ON' : 'OFF'}`]);
+        return;
+      }
+      if (lower === 'dark on' || lower === 'dark off') {
+        const next = lower === 'dark on';
+        updateSettings({ darkMode: next });
+        appendLines([`Theme set to ${next ? 'dark' : 'light'} mode`]);
+        return;
+      }
+      if (lower === 'night on' || lower === 'night off') {
+        const next = lower === 'night on';
+        updateSettings({ nightShift: next });
+        appendLines([`Night Shift ${next ? 'ON' : 'OFF'}`]);
+        return;
+      }
+      if (lower === 'dnd on' || lower === 'dnd off') {
+        const next = lower === 'dnd on';
+        updateSettings({ doNotDisturb: next });
+        appendLines([`Do Not Disturb ${next ? 'ON' : 'OFF'}`]);
+        return;
+      }
+
+      const brightMatch = lower.match(/^brightness\s+(\d{1,3})$/);
+      if (brightMatch) {
+        const val = Math.min(100, Math.max(15, Number(brightMatch[1])));
+        updateSettings({ brightness: val });
+        appendLines([`Brightness set to ${val}%`]);
+        return;
+      }
+      const volMatch = lower.match(/^volume\s+(\d{1,3})$/);
+      if (volMatch) {
+        const val = Math.min(100, Math.max(0, Number(volMatch[1])));
+        updateSettings({ volume: val });
+        appendLines([`Volume set to ${val}%`]);
+        return;
+      }
+
+      if (lower.startsWith('timer ')) {
+        const rest = cmd.slice(6).trim().split(/\s+/);
+        const sec = parseDurationToSeconds(rest[0] || '');
+        if (sec) {
+          const label = rest.slice(1).join(' ') || 'Terminal Timer';
+          setTimers((prev) => [
+            {
+              id: `tm-${Date.now()}`,
+              kind: 'timer',
+              label,
+              totalSeconds: sec,
+              remainingSeconds: sec,
+              running: true,
+              completed: false,
+              createdAt: nowTimeStr(),
+            },
+            ...prev,
+          ]);
+          appendLines([`Started timer "${label}" (${formatCountdown(sec)})`]);
+          return;
+        }
+      }
+
+      if (lower === 'scan' || lower === 'scan_files') {
+        if (!bridgeStatus?.connected || !pairing) {
+          appendLines(['[warn] Connect the PC Companion Agent in Settings to scan desktop folders.']);
+          return;
+        }
+        appendLines(['Scanning permitted PC folders...']);
+        void enqueuePcBridgeAction({
+          tool: 'organize_files',
+          appId: 'files',
+          summary: 'Scan permitted PC folders',
+          payload: { action: 'scan_files', targetDevice: 'pc' },
+        });
+        return;
+      }
+
+      if (['sysinfo', 'ip', 'ipconfig', 'ifconfig', 'pwd', 'whoami'].includes(lower)) {
+        if (bridgeStatus?.connected && pairing) {
+          appendLines([`[pc] Running "${cmd}" on ${bridgeStatus.agentHostname || 'PC'}...`]);
+          void enqueuePcBridgeAction({
+            tool: 'control_app',
+            appId: 'terminal',
+            summary: `PC terminal: ${cmd}`,
+            payload: { appId: 'terminal', command: 'run_shell', body: cmd, targetDevice: 'pc' },
+          });
+        } else {
+          appendLines([
+            `browser-session | userAgent: ${navigator.platform || 'Web'} | pair PC Agent in Settings for host ${cmd}`,
+          ]);
+        }
+        return;
+      }
+
+      // Route natural language or "ask ..." / "weather ..." directly to TOSH AI
+      appendLines([`[tosh] Dispatching: "${cmd}"`]);
+      void sendCommand(lower.startsWith('ask ') ? cmd.slice(4) : cmd);
+    },
+    [
+      activeSettings,
+      apps,
+      bridgeStatus,
+      deviceTarget,
+      enqueuePcBridgeAction,
+      files,
+      filesAuthorized,
+      pairing,
+      sendCommand,
+      timers.length,
+      updateSettings,
+    ]
+  );
+
   const handleResetWorkspace = () => {
     localStorage.removeItem(STORAGE_KEY);
     setDeviceTarget('pc');
@@ -1065,6 +1511,8 @@ export default function App() {
     setEmails(INITIAL_EMAILS);
     setEvents(INITIAL_EVENTS);
     setTasks(INITIAL_TASKS);
+    setNotes(INITIAL_NOTES);
+    setTimers([]);
     setActionLog([]);
     setTurns([]);
   };
@@ -1109,6 +1557,14 @@ export default function App() {
                 emails={emails}
                 events={events}
                 tasks={tasks}
+                notes={notes}
+                timers={timers}
+                onToggleTimer={(id) =>
+                  setTimers((prev) =>
+                    prev.map((t) => (t.id === id ? { ...t, running: !t.running } : t))
+                  )
+                }
+                onDismissTimer={(id) => setTimers((prev) => prev.filter((t) => t.id !== id))}
                 mediaTracks={mediaTracks}
                 activeTrackIndex={activeTrackIndex}
                 isMediaPlaying={isMediaPlaying}
@@ -1118,6 +1574,9 @@ export default function App() {
                   setIsMediaPlaying(true);
                 }}
                 terminalLines={terminalLines}
+                onRunTerminalCmd={runTerminalCommand}
+                onClearTerminal={() => setTerminalLines([])}
+                bridgeStatus={bridgeStatus}
                 actionLog={actionLog}
                 onQuickCommand={(prompt) => void sendCommand(prompt)}
                 viewportRef={viewportRef}
@@ -1127,19 +1586,54 @@ export default function App() {
             {activeTab === 'files' && (
               <FileOrganizer
                 files={files}
+                filesAuthorized={filesAuthorized}
+                onRequestFilesAuth={() =>
+                  setApps((prev) =>
+                    prev.map((a) => (a.id === 'files' ? { ...a, authorized: true } : a))
+                  )
+                }
                 onCreateFile={(name, folder, previewText) => {
+                  const newId = `f-${Date.now()}`;
                   setFiles((prev) => [
                     {
-                      id: `f-${Date.now()}`,
+                      id: newId,
                       name,
                       folder,
-                      category: 'document',
+                      category: inferFileCategory(name),
                       sizeBytes: Math.max(128, previewText.length),
                       modifiedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
                       previewText: previewText || 'Empty document.',
+                      content: previewText,
                     },
                     ...prev,
                   ]);
+                  // Write real file to mounted local directory handle if available
+                  const rootDir = localRootHandleRef.current;
+                  if (rootDir) {
+                    void (async () => {
+                      try {
+                        const fh = await rootDir.getFileHandle(name, { create: true });
+                        const writable = await fh.createWritable();
+                        await writable.write(previewText || '');
+                        await writable.close();
+                        localFileHandlesRef.current.set(newId, {
+                          id: newId,
+                          fileHandle: fh,
+                          dirHandle: rootDir,
+                        });
+                      } catch {
+                        // Ignore write permission decline
+                      }
+                    })();
+                  }
+                  if (pairing && filesAuthorized) {
+                    void enqueuePcBridgeAction({
+                      tool: 'organize_files',
+                      appId: 'files',
+                      summary: `Create ${name} in ${folder}`,
+                      payload: { action: 'create_file', fileName: name, folder, content: previewText },
+                    });
+                  }
                 }}
                 onMoveFile={(fileId, folder) => {
                   setFiles((prev) =>
@@ -1147,10 +1641,53 @@ export default function App() {
                   );
                 }}
                 onDeleteFile={(fileId) => {
+                  const handleEntry = localFileHandlesRef.current.get(fileId);
+                  if (handleEntry) {
+                    void handleEntry.dirHandle
+                      .removeEntry(handleEntry.fileHandle.name)
+                      .then(() => {
+                        localFileHandlesRef.current.delete(fileId);
+                      })
+                      .catch(() => {});
+                  }
                   setFiles((prev) => prev.filter((f) => f.id !== fileId));
                 }}
-                onImportLocalFiles={(imported) => {
-                  setFiles((prev) => [...imported, ...prev]);
+                onImportLocalFiles={(imported, handles, rootDir) => {
+                  if (rootDir) localRootHandleRef.current = rootDir;
+                  if (handles) {
+                    for (const h of handles) {
+                      localFileHandlesRef.current.set(h.id, h);
+                    }
+                  }
+                  if (imported.length > 0) {
+                    setFiles((prev) => [...imported, ...prev]);
+                  }
+                }}
+                pcBridgeConnected={Boolean(bridgeStatus?.connected)}
+                onSyncPcFiles={() => {
+                  void enqueuePcBridgeAction({
+                    tool: 'organize_files',
+                    appId: 'files',
+                    summary: 'Sync permitted PC folders',
+                    payload: { action: 'scan_files', targetDevice: 'pc' },
+                  });
+                }}
+                onOpenPcFile={(file) => {
+                  void enqueuePcBridgeAction({
+                    tool: 'organize_files',
+                    appId: 'files',
+                    summary: `Open ${file.name} on PC`,
+                    payload: {
+                      action: 'open_file',
+                      fileId: file.id,
+                      fileName: file.name,
+                      pcPath: file.pcPath,
+                      targetDevice: 'pc',
+                    },
+                  });
+                }}
+                onAskToshAboutFile={(file) => {
+                  void sendCommand(`Read my file "${file.name}" and summarize its contents cleanly.`);
                 }}
                 onAutoOrganize={(folder) => {
                   const target = folder === 'All' ? 'all folders' : `my ${folder} folder`;
@@ -1214,17 +1751,7 @@ export default function App() {
                   setIsMediaPlaying(true);
                 }}
                 terminalLines={terminalLines}
-                onRunTerminalCmd={(cmd) => {
-                  setTerminalLines((prev) => [
-                    ...prev,
-                    `tosh@workstation:~$ ${cmd}`,
-                    cmd === 'df -h'
-                      ? 'Filesystem   Size  Used  Avail  Use%  Mounted on\n/dev/nvme0   1.0T  342G   658G   34%  /'
-                      : cmd === 'ls'
-                      ? files.slice(0, 6).map((f) => f.name).join('   ')
-                      : `[ok] "${cmd}" completed at ${nowTimeStr()}`,
-                  ]);
-                }}
+                onRunTerminalCmd={runTerminalCommand}
               />
             )}
 

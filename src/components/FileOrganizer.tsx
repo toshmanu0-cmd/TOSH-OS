@@ -1,23 +1,43 @@
 import { useMemo, useState } from 'react';
 import {
+  ExternalLink,
   FileText,
   Folder,
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Lock,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { FileFolder, VirtualFile } from '../types/tosh';
+import { inferFileCategory, isReadableTextFile } from '../utils/assistantHelpers';
+
+export interface LocalFileHandleEntry {
+  id: string;
+  fileHandle: FileSystemFileHandle;
+  dirHandle: FileSystemDirectoryHandle;
+}
 
 interface FileOrganizerProps {
   files: VirtualFile[];
+  filesAuthorized: boolean;
+  onRequestFilesAuth: () => void;
   onCreateFile: (name: string, folder: FileFolder, previewText: string) => void;
   onMoveFile: (fileId: string, folder: FileFolder) => void;
   onDeleteFile: (fileId: string) => void;
-  onImportLocalFiles: (imported: VirtualFile[]) => void;
+  onImportLocalFiles: (
+    imported: VirtualFile[],
+    handles?: LocalFileHandleEntry[],
+    rootDirHandle?: FileSystemDirectoryHandle
+  ) => void;
+  onSyncPcFiles?: () => void;
+  onOpenPcFile?: (file: VirtualFile) => void;
+  onAskToshAboutFile?: (file: VirtualFile) => void;
+  pcBridgeConnected?: boolean;
   onAutoOrganize: (folder: FileFolder | 'All') => void;
   isProcessing: boolean;
 }
@@ -30,12 +50,31 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function mapDirNameToFolder(dirName: string): FileFolder {
+  const lower = dirName.toLowerCase();
+  if (lower.includes('download')) return 'Downloads';
+  if (lower.includes('document')) return 'Documents';
+  if (lower.includes('picture') || lower.includes('photo') || lower.includes('music') || lower.includes('video')) {
+    return 'Media';
+  }
+  if (lower.includes('project') || lower.includes('src') || lower.includes('code') || lower.includes('repo')) {
+    return 'Projects';
+  }
+  return 'Desktop';
+}
+
 export function FileOrganizer({
   files,
+  filesAuthorized,
+  onRequestFilesAuth,
   onCreateFile,
   onMoveFile,
   onDeleteFile,
   onImportLocalFiles,
+  onSyncPcFiles,
+  onOpenPcFile,
+  onAskToshAboutFile,
+  pcBridgeConnected,
   onAutoOrganize,
   isProcessing,
 }: FileOrganizerProps) {
@@ -64,59 +103,113 @@ export function FileOrganizer({
 
   const handleConnectLocalFolder = async () => {
     setLocalBridgeMsg(null);
-    const picker = (window as unknown as {
-      showDirectoryPicker?: () => Promise<{
-        name: string;
-        values: () => AsyncIterable<{ kind: string; name: string; getFile?: () => Promise<File> }>;
-      }>;
-    }).showDirectoryPicker;
+    if (!filesAuthorized) {
+      onRequestFilesAuth();
+    }
 
-    if (!picker) {
-      setLocalBridgeMsg('Local directory picker requires a Chromium desktop window outside restricted sandboxes.');
+    const win = window as unknown as {
+      showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+    };
+
+    if (!win.showDirectoryPicker) {
+      setLocalBridgeMsg(
+        'Direct folder picker requires a Chromium desktop window, or pair the PC Companion Agent in Settings to access permitted PC folders.'
+      );
       return;
     }
 
     try {
-      const dirHandle = await picker();
-      const imported: VirtualFile[] = [];
-      let count = 0;
-      for await (const entry of dirHandle.values()) {
-        if (entry.kind === 'file' && entry.getFile && count < 25) {
-          const fileObj = await entry.getFile();
-          const ext = fileObj.name.split('.').pop()?.toLowerCase() || '';
-          const category =
-            ['png', 'jpg', 'jpeg', 'webp'].includes(ext)
-              ? 'image'
-              : ['ts', 'tsx', 'js', 'py', 'json'].includes(ext)
-              ? 'code'
-              : ['zip', 'pkg', 'dmg', 'tar'].includes(ext)
-              ? 'archive'
-              : ['csv', 'xlsx'].includes(ext)
-              ? 'spreadsheet'
-              : ['mp3', 'wav', 'm4a'].includes(ext)
-              ? 'audio'
-              : 'document';
-
-          imported.push({
-            id: `local-${Date.now()}-${count}`,
-            name: fileObj.name,
-            folder: 'Desktop',
-            subPath: dirHandle.name,
-            category,
-            sizeBytes: fileObj.size,
-            modifiedAt: new Date(fileObj.lastModified).toISOString().slice(0, 16).replace('T', ' '),
-            previewText: `Mounted from local folder "${dirHandle.name}"`,
-            source: 'local',
-          });
-          count += 1;
-        }
+      let dirHandle: FileSystemDirectoryHandle;
+      try {
+        dirHandle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        dirHandle = await win.showDirectoryPicker();
       }
+
+      const targetFolder = mapDirNameToFolder(dirHandle.name);
+      const imported: VirtualFile[] = [];
+      const handles: LocalFileHandleEntry[] = [];
+      const skipNames = new Set(['node_modules', '.git', '$RECYCLE.BIN']);
+
+      const walkDir = async (
+        dir: FileSystemDirectoryHandle,
+        depth: number,
+        subPrefix: string
+      ) => {
+        if (imported.length >= 60) return;
+        const iter = (dir as unknown as {
+          values: () => AsyncIterable<FileSystemHandle>;
+        }).values();
+
+        for await (const entry of iter) {
+          if (imported.length >= 60) break;
+          if (entry.name.startsWith('.') || skipNames.has(entry.name)) continue;
+
+          if (entry.kind === 'directory') {
+            if (depth < 1) {
+              await walkDir(
+                entry as FileSystemDirectoryHandle,
+                depth + 1,
+                subPrefix ? `${subPrefix}/${entry.name}` : entry.name
+              );
+            }
+            continue;
+          }
+
+          if (entry.kind === 'file') {
+            try {
+              const fh = entry as FileSystemFileHandle;
+              const fileObj = await fh.getFile();
+              const cat = inferFileCategory(fileObj.name);
+              const fileId = `local-${Date.now()}-${imported.length}`;
+
+              let previewText = `Local disk file in "${subPrefix || dirHandle.name}"`;
+              let content: string | undefined;
+              let imageUrl: string | undefined;
+
+              if (isReadableTextFile(fileObj.name) && fileObj.size <= 65536) {
+                const rawText = await fileObj.text();
+                content = rawText.slice(0, 16000);
+                previewText = rawText.slice(0, 1200) || '(Empty file)';
+              } else if (cat === 'image' && fileObj.size <= 5 * 1024 * 1024) {
+                imageUrl = URL.createObjectURL(fileObj);
+              }
+
+              imported.push({
+                id: fileId,
+                name: fileObj.name,
+                folder: targetFolder,
+                subPath: subPrefix || dirHandle.name,
+                category: cat,
+                sizeBytes: fileObj.size,
+                modifiedAt: new Date(fileObj.lastModified).toISOString().slice(0, 16).replace('T', ' '),
+                previewText,
+                content,
+                imageUrl,
+                source: 'local',
+              });
+              handles.push({ id: fileId, fileHandle: fh, dirHandle: dir });
+            } catch {
+              // Skip unreadable file entry
+            }
+          }
+        }
+      };
+
+      await walkDir(dirHandle, 0, '');
+
       if (imported.length > 0) {
-        onImportLocalFiles(imported);
-        setSelectedFolder('Desktop');
-        setLocalBridgeMsg(`Mounted ${imported.length} files from "${dirHandle.name}" into Desktop.`);
+        onImportLocalFiles(imported, handles, dirHandle);
+        setSelectedFolder(targetFolder);
+        setSelectedFileId(imported[0].id);
+        setLocalBridgeMsg(
+          `Mounted ${imported.length} file(s) from "${dirHandle.name}" into ${targetFolder}. TOSH can now read and write inside this folder.`
+        );
       } else {
-        setLocalBridgeMsg(`Folder "${dirHandle.name}" contained no readable files.`);
+        onImportLocalFiles([], [], dirHandle);
+        setSelectedFolder(targetFolder);
+        setLocalBridgeMsg(`Connected empty folder "${dirHandle.name}" (${targetFolder}). You can create new files inside it.`);
       }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
@@ -147,19 +240,30 @@ export function FileOrganizer({
             File Organizer
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Inspect directories, connect local disk folders, or ask TOSH to sort cluttered folders automatically.
+            Access, inspect, edit, and organize your permitted local or PC folders with TOSH.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleConnectLocalFolder}
+            onClick={() => void handleConnectLocalFolder()}
             className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:bg-[#12151C] dark:text-slate-200 dark:hover:bg-white/[0.05] transition-colors cursor-pointer whitespace-nowrap"
           >
             <HardDrive className="h-3.5 w-3.5" />
             <span>Connect Local Folder</span>
           </button>
+
+          {pcBridgeConnected && onSyncPcFiles && (
+            <button
+              type="button"
+              onClick={onSyncPcFiles}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Sync Permitted PC Files</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -172,6 +276,22 @@ export function FileOrganizer({
           </button>
         </div>
       </div>
+
+      {!filesAuthorized && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <Lock className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>File Explorer permission is currently restricted for TOSH AI commands.</span>
+          </div>
+          <button
+            type="button"
+            onClick={onRequestFilesAuth}
+            className="rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 cursor-pointer"
+          >
+            Grant File Permission
+          </button>
+        </div>
+      )}
 
       {localBridgeMsg && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300">
@@ -218,7 +338,7 @@ export function FileOrganizer({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter files by name or subfolder..."
+                  placeholder="Filter files by name, source, or subfolder..."
                   className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none dark:border-white/10 dark:bg-white/[0.04] dark:text-white"
                 />
               </div>
@@ -269,11 +389,11 @@ export function FileOrganizer({
                   No files match this view
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Create a new file, clear your search filter, or switch directories.
+                  Connect a local folder, sync your paired PC folders, create a file, or clear your search filter.
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto max-h-[340px] overflow-y-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 dark:border-white/10 dark:text-slate-400">
@@ -297,7 +417,7 @@ export function FileOrganizer({
                           }`}
                         >
                           <td className="px-4 py-2.5">
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
                               {file.category === 'image' ? (
                                 <ImageIcon className="h-4 w-4 text-amber-500 shrink-0" />
                               ) : (
@@ -306,6 +426,11 @@ export function FileOrganizer({
                               <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
                                 {file.name}
                               </span>
+                              {(file.source === 'local' || file.source === 'pc') && (
+                                <span className="rounded px-1.5 py-0.5 text-[10px] font-mono uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                                  {file.source === 'pc' ? 'PC' : 'Disk'}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 whitespace-nowrap">
@@ -366,6 +491,30 @@ export function FileOrganizer({
                     <span className="font-mono tabular-nums">{activeFile.modifiedAt}</span>
                   </p>
                 </div>
+
+                <div className="flex items-center gap-2">
+                  {activeFile.source === 'pc' && pcBridgeConnected && onOpenPcFile && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenPcFile(activeFile)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/[0.05] cursor-pointer"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open on PC</span>
+                    </button>
+                  )}
+                  {onAskToshAboutFile && (
+                    <button
+                      type="button"
+                      onClick={() => onAskToshAboutFile(activeFile)}
+                      disabled={isProcessing}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600/15 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-600/25 dark:text-amber-300 cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Inspect with TOSH</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {activeFile.imageUrl ? (
@@ -378,8 +527,8 @@ export function FileOrganizer({
                   />
                 </div>
               ) : (
-                <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-700 dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
-                  {activeFile.previewText || 'Binary asset — no text preview available.'}
+                <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-700 dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
+                  {activeFile.content || activeFile.previewText || 'Binary asset — no text preview available.'}
                 </pre>
               )}
             </div>
