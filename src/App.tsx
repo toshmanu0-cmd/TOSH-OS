@@ -161,6 +161,8 @@ export default function App() {
   const analyserRafRef = useRef<number>(0);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const speakAnimRef = useRef<number>(0);
+  const bridgePatchQueueRef = useRef<Record<string, unknown>>({});
+  const bridgePatchTimerRef = useRef<number | null>(null);
 
   const activeSettings = settingsByDevice[deviceTarget];
 
@@ -227,13 +229,67 @@ export default function App() {
   }, [activeSettings.darkMode]);
 
   const updateSettings = useCallback(
-    (patch: Partial<SystemSettings>, target: DeviceTarget = deviceTarget) => {
+    (
+      patch: Partial<SystemSettings>,
+      target: DeviceTarget = deviceTarget,
+      options?: { skipBridgeSync?: boolean }
+    ) => {
       setSettingsByDevice((prev) => ({
         ...prev,
         [target]: { ...prev[target], ...patch },
       }));
+
+      if (!options?.skipBridgeSync && pairing && target === 'pc') {
+        const hardwareKeys: Array<keyof SystemSettings> = [
+          'brightness',
+          'volume',
+          'darkMode',
+          'nightShift',
+          'doNotDisturb',
+          'wifi',
+          'bluetooth',
+          'powerMode',
+          'screenLock',
+        ];
+        let hasHardwareChange = false;
+        for (const k of hardwareKeys) {
+          if (patch[k] !== undefined) {
+            bridgePatchQueueRef.current[k] = patch[k];
+            hasHardwareChange = true;
+          }
+        }
+        if (hasHardwareChange) {
+          if (bridgePatchTimerRef.current) {
+            window.clearTimeout(bridgePatchTimerRef.current);
+          }
+          const activePairing = pairing;
+          bridgePatchTimerRef.current = window.setTimeout(() => {
+            const payload = { ...bridgePatchQueueRef.current, targetDevice: 'pc' };
+            bridgePatchQueueRef.current = {};
+            bridgePatchTimerRef.current = null;
+            void fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(activePairing.pairId)}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Bridge-Token': activePairing.token,
+              },
+              body: JSON.stringify({
+                actions: [
+                  {
+                    id: `ui-${Date.now()}`,
+                    tool: 'update_system_setting',
+                    appId: 'settings',
+                    summary: `Sync ${Object.keys(payload).filter((k) => k !== 'targetDevice').join(', ')} on PC`,
+                    payload,
+                  },
+                ],
+              }),
+            }).catch(() => {});
+          }, 250);
+        }
+      }
     },
-    [deviceTarget]
+    [deviceTarget, pairing]
   );
 
   // Speak via Gemini TTS (/api/tosh/speak)
@@ -391,7 +447,7 @@ export default function App() {
           if (typeof p.activeWindow === 'string') {
             patch.activeWindow = p.activeWindow as AppId;
           }
-          updateSettings(patch, target);
+          updateSettings(patch, target, { skipBridgeSync: true });
         } else if (act.tool === 'organize_files') {
           const actionType = String(p.action || '');
           if (actionType === 'batch_move' || actionType === 'rename') {

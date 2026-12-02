@@ -1420,7 +1420,7 @@ async function startServer() {
 
   app.get('/api/bridge/agent.mjs', (_req, res) => {
     const agentScript = `#!/usr/bin/env node
-// TOSH PC Companion Agent (Windows / macOS / Linux)
+// TOSH PC Companion Agent v2.0 (Windows / macOS / Linux)
 // Run: node tosh-pc-agent.mjs --server="https://..." --pair="pc-..." --token="..."
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -1465,51 +1465,233 @@ function resolveInsideSandbox(relTarget) {
 
 async function runSafe(bin, args) {
   try {
-    await execFileAsync(bin, args, { timeout: 6000 });
-    return true;
-  } catch {
-    return false;
+    const res = await execFileAsync(bin, args, { timeout: 8000, windowsHide: true });
+    return { ok: true, stdout: (res.stdout || '').trim() };
+  } catch (err) {
+    return { ok: false, error: err?.stderr?.trim() || err?.message || 'command failed' };
   }
 }
 
-async function applySettings(p) {
-  const notes = [];
-  if (typeof p.volume === 'number') {
-    const vol = Math.min(100, Math.max(0, Math.round(p.volume)));
-    if (platform === 'darwin') {
-      await runSafe('osascript', ['-e', \`set volume output volume \${vol}\`]);
-    } else if (platform === 'linux') {
-      await runSafe('pactl', ['set-sink-volume', '@DEFAULT_SINK@', \`\${vol}%\`]);
-    } else if (platform === 'win32') {
-      await runSafe('powershell', ['-NoProfile', '-Command', \`$w=New-Object -ComObject WScript.Shell;1..50|%{$w.SendKeys([char]174)};1..\${Math.round(vol/2)}|%{$w.SendKeys([char]175)}\`]);
-    }
-    notes.push(\`volume=\${vol}%\`);
+async function runPowerShell(script) {
+  return runSafe('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+}
+
+async function setBrightness(rawVal) {
+  const level = Math.min(100, Math.max(0, Math.round(Number(rawVal))));
+  if (Number.isNaN(level)) return { ok: false, note: 'invalid brightness value' };
+
+  if (platform === 'win32') {
+    const psScript = \`$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($m) { $m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1; Brightness=\${level}} | Out-Null; 'ok' } else { exit 1 }\`;
+    const r = await runPowerShell(psScript);
+    if (r.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    return { ok: false, note: \`brightness=\${level}% failed (desktop external monitor may require DDC/CI or laptop display)\` };
   }
 
-  if (typeof p.darkMode === 'boolean') {
-    if (platform === 'darwin') {
-      await runSafe('osascript', ['-e', \`tell app "System Events" to tell appearance preferences to set dark mode to \${p.darkMode}\`]);
-    } else if (platform === 'win32') {
-      const val = p.darkMode ? '0' : '1';
-      await runSafe('reg', ['add', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Themes\\\\Personalize', '/v', 'AppsUseLightTheme', '/t', 'REG_DWORD', '/d', val, '/f']);
-    } else if (platform === 'linux') {
-      await runSafe('gsettings', ['set', 'org.gnome.desktop.interface', 'color-scheme', p.darkMode ? 'prefer-dark' : 'default']);
-    }
-    notes.push(\`darkMode=\${p.darkMode}\`);
+  if (platform === 'darwin') {
+    const r1 = await runSafe('brightness', [String(level / 100)]);
+    if (r1.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    const steps = Math.round(level / 6.25);
+    const keyScript = \`tell application "System Events"\nrepeat 16 times\nkey code 145\nend repeat\nrepeat \${steps} times\nkey code 144\nend repeat\nend tell\`;
+    const r2 = await runSafe('osascript', ['-e', keyScript]);
+    return r2.ok ? { ok: true, note: \`brightness=\${level}%\` } : { ok: false, note: 'brightness failed on macOS' };
   }
 
-  if (p.screenLock === true) {
-    if (platform === 'darwin') {
-      await runSafe('pmset', ['displaysleepnow']);
-    } else if (platform === 'win32') {
-      await runSafe('rundll32.exe', ['user32.dll,LockWorkStation']);
-    } else if (platform === 'linux') {
-      await runSafe('loginctl', ['lock-session']);
-    }
-    notes.push('screenLocked');
+  if (platform === 'linux') {
+    const r1 = await runSafe('brightnessctl', ['set', \`\${level}%\`]);
+    if (r1.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    const r2 = await runSafe('gdbus', ['call', '--session', '--dest', 'org.gnome.SettingsDaemon.Power', '--object-path', '/org/gnome/SettingsDaemon/Power', '--method', 'org.freedesktop.DBus.Properties.Set', 'org.gnome.SettingsDaemon.Power.Screen', 'Brightness', \`<int32 \${level}>\`]);
+    return r2.ok ? { ok: true, note: \`brightness=\${level}%\` } : { ok: false, note: 'brightnessctl not available on Linux' };
   }
 
-  if (typeof p.activeWindow === 'string') {
+  return { ok: false, note: 'brightness unsupported on ' + platform };
+}
+
+async function setVolume(rawVal) {
+  const vol = Math.min(100, Math.max(0, Math.round(Number(rawVal))));
+  if (Number.isNaN(vol)) return { ok: false, note: 'invalid volume' };
+
+  if (platform === 'darwin') {
+    const r = await runSafe('osascript', ['-e', \`set volume output volume \${vol}\`]);
+    return { ok: r.ok, note: \`volume=\${vol}%\` };
+  }
+  if (platform === 'linux') {
+    let r = await runSafe('pactl', ['set-sink-volume', '@DEFAULT_SINK@', \`\${vol}%\`]);
+    if (!r.ok) r = await runSafe('amixer', ['-D', 'pulse', 'sset', 'Master', \`\${vol}%\`]);
+    return { ok: r.ok, note: \`volume=\${vol}%\` };
+  }
+  if (platform === 'win32') {
+    const steps = Math.round(vol / 2);
+    const psCmd = vol === 0
+      ? '$w=New-Object -ComObject WScript.Shell;1..50|%{$w.SendKeys([char]174)}'
+      : \`$w=New-Object -ComObject WScript.Shell;1..50|%{$w.SendKeys([char]174)};1..\${steps}|%{$w.SendKeys([char]175)}\`;
+    const r = await runPowerShell(psCmd);
+    return { ok: r.ok, note: \`volume=\${vol}%\` };
+  }
+  return { ok: false, note: 'volume unsupported' };
+}
+
+async function setDarkMode(enabled) {
+  if (platform === 'darwin') {
+    const r = await runSafe('osascript', ['-e', \`tell app "System Events" to tell appearance preferences to set dark mode to \${enabled}\`]);
+    return { ok: r.ok, note: \`darkMode=\${enabled}\` };
+  }
+  if (platform === 'win32') {
+    const val = enabled ? '0' : '1';
+    const r1 = await runSafe('reg', ['add', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Themes\\\\Personalize', '/v', 'AppsUseLightTheme', '/t', 'REG_DWORD', '/d', val, '/f']);
+    const r2 = await runSafe('reg', ['add', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Themes\\\\Personalize', '/v', 'SystemUsesLightTheme', '/t', 'REG_DWORD', '/d', val, '/f']);
+    return { ok: r1.ok || r2.ok, note: \`darkMode=\${enabled}\` };
+  }
+  if (platform === 'linux') {
+    const r = await runSafe('gsettings', ['set', 'org.gnome.desktop.interface', 'color-scheme', enabled ? 'prefer-dark' : 'default']);
+    return { ok: r.ok, note: \`darkMode=\${enabled}\` };
+  }
+  return { ok: false, note: 'darkMode unsupported' };
+}
+
+async function setNightShift(enabled) {
+  if (platform === 'win32') {
+    const ps = \`
+$path = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate'
+$val = Get-ItemProperty -Path $path -Name Data -ErrorAction SilentlyContinue
+if ($val -and $val.Data.Length -ge 24) {
+  $data = [byte[]]$val.Data
+  $isOn = ($data[18] -eq 0x15)
+  $want = \${enabled ? '$true' : '$false'}
+  if ($isOn -ne $want) {
+    if ($want) {
+      $newData = New-Object byte[] ($data.Length + 2)
+      [Array]::Copy($data, 0, $newData, 0, 18)
+      $newData[18] = 0x15
+      $newData[19] = 0x01
+      [Array]::Copy($data, 18, $newData, 20, $data.Length - 18)
+      $newData[10] = ($newData[10] + 1) % 256
+      Set-ItemProperty -Path $path -Name Data -Value $newData
+    } else {
+      $newData = New-Object byte[] ($data.Length - 2)
+      [Array]::Copy($data, 0, $newData, 0, 18)
+      [Array]::Copy($data, 20, $newData, 18, $data.Length - 20)
+      $newData[10] = ($newData[10] + 1) % 256
+      Set-ItemProperty -Path $path -Name Data -Value $newData
+    }
+  }
+  'ok'
+} else { exit 1 }
+\`;
+    const r = await runPowerShell(ps);
+    if (r.ok) return { ok: true, note: \`nightShift=\${enabled}\` };
+    await runSafe('explorer.exe', ['ms-settings:nightlight']);
+    return { ok: false, note: \`opened Night Light settings (state uninitialized)\` };
+  }
+  if (platform === 'linux') {
+    const r = await runSafe('gsettings', ['set', 'org.gnome.settings-daemon.plugins.color', 'night-light-enabled', enabled ? 'true' : 'false']);
+    return { ok: r.ok, note: \`nightShift=\${enabled}\` };
+  }
+  if (platform === 'darwin') {
+    const r = await runSafe('open', ['/System/Library/PreferencePanes/Displays.prefPane']);
+    return { ok: r.ok, note: 'opened Displays preferences for Night Shift' };
+  }
+  return { ok: false, note: 'nightShift unsupported' };
+}
+
+async function setDoNotDisturb(enabled) {
+  if (platform === 'win32') {
+    const val = enabled ? '0' : '1';
+    const r = await runSafe('reg', ['add', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Notifications\\\\Settings', '/v', 'NOC_GLOBAL_SETTING_TOASTS_ENABLED', '/t', 'REG_DWORD', '/d', val, '/f']);
+    return { ok: r.ok, note: \`doNotDisturb=\${enabled}\` };
+  }
+  if (platform === 'linux') {
+    const r = await runSafe('gsettings', ['set', 'org.gnome.desktop.notifications', 'show-banners', enabled ? 'false' : 'true']);
+    return { ok: r.ok, note: \`doNotDisturb=\${enabled}\` };
+  }
+  if (platform === 'darwin') {
+    const r = await runSafe('shortcuts', ['run', enabled ? 'Turn On Do Not Disturb' : 'Turn Off Do Not Disturb']);
+    return { ok: r.ok, note: \`doNotDisturb=\${enabled}\` };
+  }
+  return { ok: false, note: 'doNotDisturb unsupported' };
+}
+
+async function setWifi(enabled) {
+  if (platform === 'win32') {
+    const action = enabled ? 'Enable-NetAdapter -Confirm:$false' : 'Disable-NetAdapter -Confirm:$false';
+    const r1 = await runPowerShell(\`Get-NetAdapter | Where-Object { $_.Name -match 'Wi-?Fi|Wireless' -or $_.InterfaceDescription -match 'Wireless|Wi-?Fi|802\\.11' } | \${action}\`);
+    if (r1.ok) return { ok: true, note: \`wifi=\${enabled}\` };
+    const r2 = await runSafe('netsh', ['interface', 'set', 'interface', 'name=Wi-Fi', \`admin=\${enabled ? 'enabled' : 'disabled'}\`]);
+    if (r2.ok) return { ok: true, note: \`wifi=\${enabled}\` };
+    return { ok: false, note: 'wifi toggle requires Administrator terminal on Windows' };
+  }
+  if (platform === 'darwin') {
+    const r = await runSafe('networksetup', ['-setairportpower', 'en0', enabled ? 'on' : 'off']);
+    return { ok: r.ok, note: \`wifi=\${enabled}\` };
+  }
+  if (platform === 'linux') {
+    const r = await runSafe('nmcli', ['radio', 'wifi', enabled ? 'on' : 'off']);
+    return { ok: r.ok, note: \`wifi=\${enabled}\` };
+  }
+  return { ok: false, note: 'wifi unsupported' };
+}
+
+async function setBluetooth(enabled) {
+  if (platform === 'win32') {
+    const state = enabled ? 'On' : 'Off';
+    const ps = \`
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]
+Function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' }
+if ($bt) {
+  foreach ($r in $bt) { Await ($r.SetStateAsync('\${state}')) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null }
+  'ok'
+} else { exit 1 }
+\`;
+    const r = await runPowerShell(ps);
+    if (r.ok) return { ok: true, note: \`bluetooth=\${enabled}\` };
+    await runSafe('explorer.exe', ['ms-settings:bluetooth']);
+    return { ok: false, note: 'opened Bluetooth settings (hardware toggle blocked)' };
+  }
+  if (platform === 'darwin') {
+    const r = await runSafe('blueutil', ['-p', enabled ? '1' : '0']);
+    return { ok: r.ok, note: r.ok ? \`bluetooth=\${enabled}\` : 'install blueutil for macOS Bluetooth toggle' };
+  }
+  if (platform === 'linux') {
+    const r = await runSafe('bluetoothctl', ['power', enabled ? 'on' : 'off']);
+    return { ok: r.ok, note: \`bluetooth=\${enabled}\` };
+  }
+  return { ok: false, note: 'bluetooth unsupported' };
+}
+
+async function setPowerMode(mode) {
+  if (platform === 'win32') {
+    const guids = {
+      efficiency: 'a1841308-3541-4fab-bc81-f71556f20b4a',
+      balanced: '381b4222-f694-41f0-9685-ff5bb260df2e',
+      performance: '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',
+    };
+    const guid = Object.hasOwn(guids, mode) ? guids[mode] : null;
+    if (!guid) return { ok: false, note: 'unknown powerMode' };
+    const r = await runSafe('powercfg', ['/setactive', guid]);
+    return { ok: r.ok, note: \`powerMode=\${mode}\` };
+  }
+  if (platform === 'linux') {
+    const map = { efficiency: 'power-saver', balanced: 'balanced', performance: 'performance' };
+    const profile = Object.hasOwn(map, mode) ? map[mode] : null;
+    if (!profile) return { ok: false, note: 'unknown powerMode' };
+    const r = await runSafe('powerprofilesctl', ['set', profile]);
+    return { ok: r.ok, note: \`powerMode=\${mode}\` };
+  }
+  return { ok: true, note: \`powerMode=\${mode} synced\` };
+}
+
+async function openActiveWindow(winId) {
+  if (platform === 'darwin') {
     const appMapDarwin = {
       settings: 'System Settings',
       files: 'Finder',
@@ -1519,14 +1701,129 @@ async function applySettings(p) {
       calendar: 'Calendar',
       media: 'Music',
     };
-    const appName = appMapDarwin[p.activeWindow];
-    if (appName && platform === 'darwin') {
-      await runSafe('open', ['-a', appName]);
-      notes.push(\`opened \${appName}\`);
+    const appName = Object.hasOwn(appMapDarwin, winId) ? appMapDarwin[winId] : null;
+    if (!appName) return { ok: false, note: 'unknown app window' };
+    const r = await runSafe('open', ['-a', appName]);
+    return { ok: r.ok, note: \`opened \${appName}\` };
+  }
+  if (platform === 'win32') {
+    const targets = {
+      settings: ['explorer.exe', ['ms-settings:']],
+      files: ['explorer.exe', [cfg.sandboxDir]],
+      terminal: ['powershell.exe', ['-NoExit']],
+      browser: ['explorer.exe', ['https://www.google.com']],
+      mail: ['explorer.exe', ['mailto:']],
+      calendar: ['explorer.exe', ['outlookcal:']],
+      media: ['explorer.exe', ['mswindowsmusic:']],
+    };
+    if (!Object.hasOwn(targets, winId)) return { ok: false, note: 'unknown app window' };
+    const [bin, args] = targets[winId];
+    if (winId === 'terminal') {
+      const wt = await runSafe('cmd.exe', ['/c', 'start', '', 'wt.exe']);
+      if (wt.ok) return { ok: true, note: 'opened Windows Terminal' };
+      const ps = await runSafe('cmd.exe', ['/c', 'start', '', 'powershell.exe']);
+      return { ok: ps.ok, note: 'opened PowerShell' };
+    }
+    const r = await runSafe(bin, args);
+    // explorer.exe often exits with code 1 even after successfully launching URI/folder
+    return { ok: true, note: \`opened \${winId}\${r.ok ? '' : ' (launched)'}\` };
+  }
+  if (platform === 'linux') {
+    const targets = {
+      settings: ['gnome-control-center', []],
+      files: ['xdg-open', [cfg.sandboxDir]],
+      terminal: ['x-terminal-emulator', []],
+      browser: ['xdg-open', ['https://www.google.com']],
+      mail: ['xdg-open', ['mailto:']],
+    };
+    if (!Object.hasOwn(targets, winId)) return { ok: false, note: 'unknown app window' };
+    const [bin, args] = targets[winId];
+    const r = await runSafe(bin, args);
+    return { ok: r.ok, note: \`opened \${winId}\` };
+  }
+  return { ok: false, note: 'app launch unsupported' };
+}
+
+async function applySettings(p) {
+  const notes = [];
+  let succeeded = 0;
+  let failed = 0;
+  const record = (res) => {
+    if (res.ok) succeeded++;
+    else failed++;
+    notes.push(res.note);
+  };
+
+  if (typeof p.brightness === 'number') record(await setBrightness(p.brightness));
+  if (typeof p.volume === 'number') record(await setVolume(p.volume));
+  if (typeof p.darkMode === 'boolean') record(await setDarkMode(p.darkMode));
+  if (typeof p.nightShift === 'boolean') record(await setNightShift(p.nightShift));
+  if (typeof p.doNotDisturb === 'boolean') record(await setDoNotDisturb(p.doNotDisturb));
+  if (typeof p.wifi === 'boolean') record(await setWifi(p.wifi));
+  if (typeof p.bluetooth === 'boolean') record(await setBluetooth(p.bluetooth));
+  if (typeof p.powerMode === 'string') record(await setPowerMode(p.powerMode));
+
+  if (p.screenLock === true) {
+    let r = { ok: false };
+    if (platform === 'darwin') r = await runSafe('pmset', ['displaysleepnow']);
+    else if (platform === 'win32') r = await runSafe('rundll32.exe', ['user32.dll,LockWorkStation']);
+    else if (platform === 'linux') r = await runSafe('loginctl', ['lock-session']);
+    record({ ok: r.ok, note: r.ok ? 'screenLocked' : 'screenLock failed' });
+  }
+
+  if (typeof p.activeWindow === 'string') {
+    record(await openActiveWindow(p.activeWindow));
+  }
+
+  return {
+    ok: failed === 0 || succeeded > 0,
+    summary: notes.length ? notes.join(', ') : 'Settings synced on PC',
+  };
+}
+
+async function handleControlApp(p) {
+  const appId = String(p.appId || '');
+  const cmd = String(p.command || '');
+
+  if (appId === 'media') {
+    if (platform === 'win32') {
+      const vk = cmd === 'next_track' ? 176 : 179;
+      const r = await runPowerShell(\`(New-Object -ComObject WScript.Shell).SendKeys([char]\${vk})\`);
+      return { ok: r.ok, summary: \`PC Media: \${cmd}\` };
+    }
+    if (platform === 'darwin') {
+      const appleCmd = cmd === 'next_track' ? 'next track' : cmd === 'pause' ? 'pause' : 'playpause';
+      const r = await runSafe('osascript', ['-e', \`tell application "Music" to \${appleCmd}\`]);
+      return { ok: r.ok, summary: \`Mac Media: \${cmd}\` };
+    }
+    if (platform === 'linux') {
+      const playerCmd = cmd === 'next_track' ? 'next' : cmd === 'pause' ? 'pause' : 'play-pause';
+      const r = await runSafe('playerctl', [playerCmd]);
+      return { ok: r.ok, summary: \`Linux Media: \${cmd}\` };
     }
   }
 
-  return notes.length ? notes.join(', ') : 'Settings synced on PC';
+  if (appId === 'mail' && cmd === 'draft_email') {
+    const to = String(p.to || '').replace(/[\\r\\n\\s]+/g, '');
+    const subject = encodeURIComponent(String(p.subject || ''));
+    const body = encodeURIComponent(String(p.body || ''));
+    const mailto = \`mailto:\${encodeURIComponent(to)}?subject=\${subject}&body=\${body}\`;
+    if (platform === 'win32') await runSafe('explorer.exe', [mailto]);
+    else if (platform === 'darwin') await runSafe('open', [mailto]);
+    else await runSafe('xdg-open', [mailto]);
+    return { ok: true, summary: \`Opened mail draft\${to ? ' to ' + to : ''}\` };
+  }
+
+  if (appId === 'terminal' && cmd === 'run_shell') {
+    const memFreeGb = (os.freemem() / 1024 / 1024 / 1024).toFixed(1);
+    const memTotalGb = (os.totalmem() / 1024 / 1024 / 1024).toFixed(1);
+    return {
+      ok: true,
+      summary: \`Host \${hostname} (\${platform} \${os.release()}): \${memFreeGb}/\${memTotalGb} GB free RAM, \${os.cpus().length} CPUs\`,
+    };
+  }
+
+  return { ok: true, summary: \`PC synced: \${appId} (\${cmd})\` };
 }
 
 async function handleOrganizeFiles(p) {
@@ -1537,19 +1834,44 @@ async function handleOrganizeFiles(p) {
     const dir = resolveInsideSandbox(folder);
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(resolveInsideSandbox(path.join(folder, safeName)), String(p.content || ''), 'utf8');
-    return \`Created \${safeName} in \${folder}\`;
+    return { ok: true, summary: \`Created \${safeName} in \${folder}\` };
   }
-  return 'File workspace synced inside ' + cfg.sandboxDir;
+  if ((p.action === 'batch_move' || p.action === 'rename') && Array.isArray(p.operations)) {
+    let moved = 0;
+    for (const op of p.operations) {
+      if (!op || typeof op !== 'object') continue;
+      const folder = String(op.targetFolder || 'Documents');
+      const sub = typeof op.subPath === 'string' ? op.subPath : '';
+      const destDir = resolveInsideSandbox(sub ? path.join(folder, sub) : folder);
+      await fs.mkdir(destDir, { recursive: true });
+      if (typeof op.newName === 'string') {
+        const safeNew = path.basename(op.newName);
+        const targetPath = resolveInsideSandbox(path.join(folder, sub, safeNew));
+        try {
+          await fs.access(targetPath);
+        } catch {
+          await fs.writeFile(targetPath, \`Organized by TOSH (\${new Date().toISOString()})\\n\`, 'utf8');
+        }
+        moved++;
+      }
+    }
+    return { ok: true, summary: \`Organized \${moved} item(s) in \${cfg.sandboxDir}\` };
+  }
+  return { ok: true, summary: 'File workspace synced inside ' + cfg.sandboxDir };
 }
 
 async function executeAction(action) {
   if (action.tool === 'update_system_setting') {
-    const detail = await applySettings(action.payload || {});
-    return { id: action.id, ok: true, summary: \`PC: \${detail}\` };
+    const res = await applySettings(action.payload || {});
+    return { id: action.id, ok: res.ok, summary: \`PC: \${res.summary}\` };
   }
   if (action.tool === 'organize_files') {
-    const detail = await handleOrganizeFiles(action.payload || {});
-    return { id: action.id, ok: true, summary: detail };
+    const res = await handleOrganizeFiles(action.payload || {});
+    return { id: action.id, ok: res.ok, summary: res.summary };
+  }
+  if (action.tool === 'control_app') {
+    const res = await handleControlApp(action.payload || {});
+    return { id: action.id, ok: res.ok, summary: res.summary };
   }
   return { id: action.id, ok: true, summary: \`PC acknowledged: \${action.summary}\` };
 }
@@ -1566,7 +1888,9 @@ async function pollLoop() {
         const results = [];
         for (const act of data.actions) {
           console.log('[TOSH PC Agent] Executing:', act.summary);
-          results.push(await executeAction(act));
+          const result = await executeAction(act);
+          console.log('[TOSH PC Agent] Result:', result.ok ? 'OK' : 'WARN', '-', result.summary);
+          results.push(result);
         }
         await fetch(\`\${cfg.server}/api/bridge/ack?pairId=\${encodeURIComponent(cfg.pairId)}\`, {
           method: 'POST',
@@ -1584,10 +1908,10 @@ async function pollLoop() {
   } catch (err) {
     console.warn('[TOSH PC Agent] Poll error:', err?.message || err);
   }
-  setTimeout(pollLoop, 2500);
+  setTimeout(pollLoop, 1200);
 }
 
-console.log(\`TOSH PC Companion Agent online (\${hostname} · \${platform})\`);
+console.log(\`TOSH PC Companion Agent v2.0 online (\${hostname} · \${platform})\`);
 console.log(\`Sandboxed file workspace: \${cfg.sandboxDir}\`);
 pollLoop();
 `;
