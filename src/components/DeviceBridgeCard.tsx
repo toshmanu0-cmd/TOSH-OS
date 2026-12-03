@@ -77,8 +77,14 @@ export function DeviceBridgeCard({
 
   const allowFlag = allowedAliases.length > 0 ? ` --allow="${allowedAliases.join(',')}"` : '';
 
-  const runCommand = pairing
+  const hasInlineToken = Boolean(pairing?.token);
+
+  const runCommand = pairing && hasInlineToken
     ? `node tosh-pc-agent.mjs --server="${serverOrigin}" --pair="${pairing.pairId}" --token="${pairing.token}"${allowFlag}`
+    : '';
+
+  const launcherDownloadUrl = pairing
+    ? `/api/bridge/launcher.cmd?pairId=${encodeURIComponent(pairing.pairId)}&server=${encodeURIComponent(serverOrigin)}&allow=${encodeURIComponent(allowedAliases.join(','))}`
     : '';
 
   const toggleFolderAlias = (id: string) => {
@@ -105,15 +111,24 @@ export function DeviceBridgeCard({
 
   const handleDownloadSilentLauncher = () => {
     if (!pairing) return;
+    if (!pairing.token && launcherDownloadUrl) {
+      const a = document.createElement('a');
+      a.href = launcherDownloadUrl;
+      a.download = 'tosh-agent-launcher.cmd';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
     const cleanServer = serverOrigin.replace(/[^a-zA-Z0-9:/._-]/g, '');
     const cleanPair = pairing.pairId.replace(/[^a-zA-Z0-9_-]/g, '');
-    const cleanToken = pairing.token.replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanToken = pairing.token.replace(/[^a-zA-Z0-9_.-]/g, '');
     const cleanAllow = allowedAliases
       .map((a) => a.replace(/[^a-z]/g, ''))
       .filter(Boolean)
       .join(',');
     const argList = [
-      `'tosh-pc-agent.mjs'`,
+      `(([char]34)+$env:TOSH_AGENT_PATH+([char]34))`,
       `'--server=${cleanServer}'`,
       `'--pair=${cleanPair}'`,
       `'--token=${cleanToken}'`,
@@ -129,8 +144,12 @@ export function DeviceBridgeCard({
       '  pause',
       '  exit /b 1',
       ')',
-      'if not exist "%~dp0tosh-pc-agent.mjs" (',
-      '  echo Put tosh-pc-agent.mjs in this same folder first ^(Step 1^).',
+      'set "TOSH_AGENT_PATH=%~dp0tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Documents\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Documents\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" (',
+      '  echo Put tosh-pc-agent.mjs in this folder or your Downloads folder first ^(Step 1^).',
       '  pause',
       '  exit /b 1',
       ')',
@@ -251,14 +270,16 @@ export function DeviceBridgeCard({
                   <Play className="h-3.5 w-3.5" />
                   <span>2. Windows Launcher (.cmd)</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCommand()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-transparent dark:text-slate-200 dark:hover:bg-white/5 transition-colors cursor-pointer"
-                >
-                  {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedCmd ? 'Copied Command' : 'Copy CLI Command'}</span>
-                </button>
+                {hasInlineToken && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCommand()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-transparent dark:text-slate-200 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                  >
+                    {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedCmd ? 'Copied Command' : 'Copy CLI Command'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void onDisconnectPairing()}
@@ -270,11 +291,11 @@ export function DeviceBridgeCard({
               </div>
 
               <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                <strong>No terminal needed (Windows):</strong> Put both downloaded files in the same folder and double-click <code className="font-mono">tosh-agent-launcher.cmd</code>—it starts hidden automatically. Move both into <code className="font-mono">Win+R → shell:startup</code> to auto-start on boot.
+                <strong>Stays paired across shutdowns:</strong> Your browser remembers this pairing permanently until you click <strong>Unpair</strong>. To auto-connect whenever your PC turns on, press <code className="font-mono">Win+R</code>, run <code className="font-mono">shell:startup</code>, and drop <code className="font-mono">tosh-agent-launcher.cmd</code> inside (keeping <code className="font-mono">tosh-pc-agent.mjs</code> in the same folder or in <code className="font-mono">Downloads</code>).
               </p>
 
               <div className="rounded-md border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 break-all dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">
-                {runCommand}
+                {runCommand || `Paired permanently (${pairing.pairId}) · Re-download Windows Launcher anytime without re-pairing.`}
               </div>
 
               {bridgeStatus?.allowedFolders && bridgeStatus.allowedFolders.length > 0 && (

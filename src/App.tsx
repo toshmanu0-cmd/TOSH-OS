@@ -216,6 +216,32 @@ export default function App() {
   }, [phoneBridge]);
 
   useEffect(() => {
+    let cancelled = false;
+    const restoreBridgeSession = async () => {
+      try {
+        const res = await fetch('/api/bridge/session', { credentials: 'same-origin' });
+        if (!res.ok || cancelled) return;
+        const data = await parseApiJson<{
+          paired?: boolean;
+          pairId?: string;
+          status?: BridgeStatusInfo;
+        }>(res);
+        if (cancelled) return;
+        if (data.paired && data.pairId) {
+          setPairing((prev) => prev ?? { pairId: data.pairId!, token: '' });
+          if (data.status) setBridgeStatus(data.status);
+        }
+      } catch {
+        // Ignore transient network errors while server wakes up
+      }
+    };
+    void restoreBridgeSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!pairing) {
       setBridgeStatus(null);
       return;
@@ -226,9 +252,19 @@ export default function App() {
         const res = await fetch(
           `/api/bridge/status?pairId=${encodeURIComponent(pairing.pairId)}`,
           {
-            headers: { 'X-Bridge-Token': pairing.token },
+            credentials: 'same-origin',
+            headers: {
+              ...(pairing.token ? { 'X-Bridge-Token': pairing.token } : {}),
+            },
           }
         );
+        if (res.status === 401) {
+          if (!cancelled) {
+            setPairing(null);
+            setBridgeStatus(null);
+          }
+          return;
+        }
         if (!res.ok) return;
         const data = await parseApiJson<BridgeStatusInfo>(res);
         if (cancelled) return;
@@ -344,9 +380,11 @@ export default function App() {
             bridgePatchTimerRef.current = null;
             void fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(activePairing.pairId)}`, {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'Content-Type': 'application/json',
-                'X-Bridge-Token': activePairing.token,
+                'X-Requested-With': 'TOSH-App',
+                ...(activePairing.token ? { 'X-Bridge-Token': activePairing.token } : {}),
               },
               body: JSON.stringify({
                 actions: [
@@ -842,9 +880,11 @@ export default function App() {
         if (pcActions.length > 0) {
           void fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(pairing.pairId)}`, {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
-              'X-Bridge-Token': pairing.token,
+              'X-Requested-With': 'TOSH-App',
+              ...(pairing.token ? { 'X-Bridge-Token': pairing.token } : {}),
             },
             body: JSON.stringify({ actions: pcActions }),
           }).catch(() => {});
@@ -1316,7 +1356,11 @@ export default function App() {
     : 'standby';
 
   const handleGeneratePairing = useCallback(async () => {
-    const res = await fetch('/api/bridge/pair', { method: 'POST' });
+    const res = await fetch('/api/bridge/pair', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'TOSH-App' },
+    });
     if (!res.ok) return;
     const data = await parseApiJson<BridgePairingState>(res);
     setPairing(data);
@@ -1327,7 +1371,11 @@ export default function App() {
     try {
       await fetch(`/api/bridge/unpair?pairId=${encodeURIComponent(pairing.pairId)}`, {
         method: 'POST',
-        headers: { 'X-Bridge-Token': pairing.token },
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'TOSH-App',
+          ...(pairing.token ? { 'X-Bridge-Token': pairing.token } : {}),
+        },
       });
     } catch {
       // Ignore network errors on unpair
@@ -1371,9 +1419,11 @@ export default function App() {
       try {
         const res = await fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(pairing.pairId)}`, {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            'X-Bridge-Token': pairing.token,
+            'X-Requested-With': 'TOSH-App',
+            ...(pairing.token ? { 'X-Bridge-Token': pairing.token } : {}),
           },
           body: JSON.stringify({
             actions: [{ id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, ...action }],

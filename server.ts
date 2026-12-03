@@ -1354,6 +1354,7 @@ interface CommandRequestBody {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -2272,6 +2273,16 @@ async function startServer() {
   }
 
   const bridgeSessions = new Map<string, BridgeSession>();
+  const revokedPairIds = new Set<string>();
+  const bridgeSigningSecretInput =
+    sanitizeSecret(process.env.TOSH_BRIDGE_SECRET) ||
+    getNvidiaApiKey() ||
+    getGroqApiKey() ||
+    sanitizeSecret(process.env.GEMINI_API_KEY);
+  const BRIDGE_SIGNING_KEY = bridgeSigningSecretInput
+    ? crypto.createHash('sha256').update(`tosh-bridge-v1:${bridgeSigningSecretInput}`).digest()
+    : crypto.randomBytes(32);
+
   const ALLOWED_BRIDGE_TOOLS = new Set([
     'update_system_setting',
     'organize_files',
@@ -2280,13 +2291,40 @@ async function startServer() {
     'launch_shortcut_action',
   ]);
 
+  function createSignedBridgeToken(pairId: string): string {
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const sig = crypto
+      .createHmac('sha256', BRIDGE_SIGNING_KEY)
+      .update(`${pairId}:${nonce}`)
+      .digest('hex')
+      .slice(0, 32);
+    return `v1_${nonce}_${sig}`;
+  }
+
+  function verifySignedBridgeToken(pairId: string, token: string): boolean {
+    if (!/^pc-[a-f0-9]{8,16}$/.test(pairId)) return false;
+    const match = /^v1_([a-f0-9]{24})_([a-f0-9]{32})$/.exec(token);
+    if (!match) return false;
+    const [, nonce, providedSig] = match;
+    const expectedSig = crypto
+      .createHmac('sha256', BRIDGE_SIGNING_KEY)
+      .update(`${pairId}:${nonce}`)
+      .digest('hex')
+      .slice(0, 32);
+    const a = Buffer.from(expectedSig, 'utf8');
+    const b = Buffer.from(providedSig, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
   function pruneBridgeSessions() {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     for (const [id, sess] of bridgeSessions.entries()) {
-      if (sess.createdAt < cutoff) bridgeSessions.delete(id);
+      const lastActivity = sess.lastSeen || sess.createdAt;
+      if (lastActivity < cutoff) bridgeSessions.delete(id);
     }
-    if (bridgeSessions.size > 50) {
-      const oldest = Array.from(bridgeSessions.keys()).slice(0, bridgeSessions.size - 50);
+    if (bridgeSessions.size > 200) {
+      const oldest = Array.from(bridgeSessions.keys()).slice(0, bridgeSessions.size - 200);
       for (const id of oldest) bridgeSessions.delete(id);
     }
   }
@@ -2299,18 +2337,132 @@ async function startServer() {
     return crypto.timingSafeEqual(a, b);
   }
 
-  function extractBridgeAuth(req: express.Request): { pairId: string; token: string } {
+  function isHttpsRequest(req: express.Request): boolean {
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return req.secure || fwdProto === 'https';
+  }
+
+  function setBridgeCookie(res: express.Response, req: express.Request, pairId: string, token: string) {
+    const val = encodeURIComponent(`${pairId}.${token}`);
+    const parts = [`tosh_bridge_auth=${val}`, 'Path=/', 'HttpOnly', 'Max-Age=31536000'];
+    if (isHttpsRequest(req)) {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', parts.join('; '));
+  }
+
+  function clearBridgeCookie(res: express.Response, req: express.Request) {
+    const parts = ['tosh_bridge_auth=', 'Path=/', 'HttpOnly', 'Max-Age=0'];
+    if (isHttpsRequest(req)) {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', parts.join('; '));
+  }
+
+  function parseCookieValue(req: express.Request, cookieName: string): string | undefined {
+    const rawCookie = String(req.headers.cookie || '');
+    if (!rawCookie) return undefined;
+    for (const pair of rawCookie.split(';')) {
+      const idx = pair.indexOf('=');
+      if (idx <= 0) continue;
+      const k = pair.slice(0, idx).trim();
+      if (k === cookieName) {
+        try {
+          return decodeURIComponent(pair.slice(idx + 1).trim());
+        } catch {
+          return pair.slice(idx + 1).trim();
+        }
+      }
+    }
+    return undefined;
+  }
+
+  function hasValidOriginOrCustomHeader(req: express.Request): boolean {
+    if (req.method === 'GET' || req.method === 'HEAD') return true;
+    const xrw = String(req.headers['x-requested-with'] || '').trim();
+    if (xrw === 'TOSH-App') return true;
+    const origin = String(req.headers.origin || '').trim();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (origin && expectedHost) {
+      try {
+        return new URL(origin).host.toLowerCase() === expectedHost;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function extractBridgeAuth(req: express.Request): { pairId: string; token: string; viaCookie: boolean } {
     const pairId = String(req.query.pairId || req.body?.pairId || req.headers['x-bridge-pair'] || '').trim();
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const headerToken = String(req.headers['x-bridge-token'] || '');
-    return { pairId, token: bearer || headerToken };
+    const explicitToken = bearer || headerToken;
+    if (pairId && explicitToken) {
+      return { pairId, token: explicitToken, viaCookie: false };
+    }
+    const cookieVal = parseCookieValue(req, 'tosh_bridge_auth');
+    if (cookieVal) {
+      const dotIdx = cookieVal.indexOf('.');
+      if (dotIdx > 0) {
+        const cookiePairId = cookieVal.slice(0, dotIdx).trim();
+        const cookieToken = cookieVal.slice(dotIdx + 1).trim();
+        if ((!pairId || pairId === cookiePairId) && cookieToken && hasValidOriginOrCustomHeader(req)) {
+          return { pairId: cookiePairId, token: cookieToken, viaCookie: true };
+        }
+      }
+    }
+    return { pairId, token: '', viaCookie: false };
   }
 
-  app.post('/api/bridge/pair', (_req, res) => {
+  function getOrHydrateBridgeSession(pairId: string, token: string): BridgeSession | null {
+    if (!pairId || !token || revokedPairIds.has(pairId)) return null;
+    const existing = bridgeSessions.get(pairId);
+    if (existing) {
+      return tokensMatch(existing.token, token) ? existing : null;
+    }
+    if (!verifySignedBridgeToken(pairId, token)) {
+      return null;
+    }
+    pruneBridgeSessions();
+    const rehydrated: BridgeSession = {
+      pairId,
+      token,
+      createdAt: Date.now(),
+      lastSeen: 0,
+      queue: [],
+      recentExecutions: [],
+    };
+    bridgeSessions.set(pairId, rehydrated);
+    return rehydrated;
+  }
+
+  function buildBridgeStatusPayload(session: BridgeSession) {
+    const connected = session.lastSeen > 0 && Date.now() - session.lastSeen < 15000;
+    return {
+      connected,
+      lastSeen: session.lastSeen ? new Date(session.lastSeen).toISOString() : undefined,
+      agentPlatform: session.agentPlatform,
+      agentHostname: session.agentHostname,
+      allowedFolders: session.allowedFolders || [],
+      pcFiles: session.pcFiles || [],
+      pendingCount: session.queue.length,
+      recentExecutions: session.recentExecutions,
+    };
+  }
+
+  app.post('/api/bridge/pair', (req, res) => {
     pruneBridgeSessions();
     const pairId = `pc-${crypto.randomBytes(4).toString('hex')}`;
-    const token = crypto.randomBytes(24).toString('hex');
+    const token = createSignedBridgeToken(pairId);
     const now = Date.now();
     bridgeSessions.set(pairId, {
       pairId,
@@ -2320,44 +2472,118 @@ async function startServer() {
       queue: [],
       recentExecutions: [],
     });
+    setBridgeCookie(res, req, pairId, token);
     res.json({ pairId, token });
+  });
+
+  app.get('/api/bridge/session', (req, res) => {
+    const { pairId, token } = extractBridgeAuth(req);
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
+      res.json({ paired: false });
+      return;
+    }
+    res.json({
+      paired: true,
+      pairId: session.pairId,
+      status: buildBridgeStatusPayload(session),
+    });
+  });
+
+  app.get('/api/bridge/launcher.cmd', (req, res) => {
+    const { pairId, token } = extractBridgeAuth(req);
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid bridge credentials.' });
+      return;
+    }
+    const proto = isHttpsRequest(req) ? 'https' : 'http';
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+    const fallbackOrigin = `${proto}://${reqHost}`;
+    const rawServer = String(req.query.server || fallbackOrigin);
+    let cleanServer = fallbackOrigin;
+    try {
+      const parsed = new URL(rawServer);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        cleanServer = parsed.origin;
+      }
+    } catch {
+      cleanServer = fallbackOrigin;
+    }
+    const cleanPair = session.pairId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanToken = session.token.replace(/[^a-zA-Z0-9_.-]/g, '');
+    const cleanAllow = String(req.query.allow || 'downloads,documents,desktop')
+      .split(',')
+      .map((s) => s.trim().toLowerCase().replace(/[^a-z]/g, ''))
+      .filter((s) => ['downloads', 'documents', 'desktop', 'pictures', 'media', 'music', 'videos'].includes(s))
+      .join(',');
+
+    const argList = [
+      `(([char]34)+$env:TOSH_AGENT_PATH+([char]34))`,
+      `'--server=${cleanServer}'`,
+      `'--pair=${cleanPair}'`,
+      `'--token=${cleanToken}'`,
+      ...(cleanAllow ? [`'--allow=${cleanAllow}'`] : []),
+    ].join(', ');
+
+    const cmdContent = [
+      '@echo off',
+      'cd /d "%~dp0"',
+      'where node >nul 2>nul',
+      'if errorlevel 1 (',
+      '  echo Node.js was not found. Please install Node.js 22+ from https://nodejs.org',
+      '  pause',
+      '  exit /b 1',
+      ')',
+      'set "TOSH_AGENT_PATH=%~dp0tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Documents\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Documents\\tosh-pc-agent.mjs"',
+      'if not exist "%TOSH_AGENT_PATH%" (',
+      '  echo Put tosh-pc-agent.mjs in this folder or your Downloads folder first ^(Step 1^).',
+      '  pause',
+      '  exit /b 1',
+      ')',
+      `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList @(${argList})"`,
+      '',
+    ].join('\r\n');
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="tosh-agent-launcher.cmd"');
+    res.send(cmdContent);
   });
 
   app.post('/api/bridge/unpair', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
-    const session = bridgeSessions.get(pairId);
-    if (!session || !tokensMatch(session.token, token)) {
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
       res.status(401).json({ error: 'Invalid bridge credentials.' });
       return;
     }
     bridgeSessions.delete(pairId);
+    revokedPairIds.add(pairId);
+    if (revokedPairIds.size > 500) {
+      const oldest = revokedPairIds.values().next().value;
+      if (oldest) revokedPairIds.delete(oldest);
+    }
+    clearBridgeCookie(res, req);
     res.json({ ok: true });
   });
 
   app.get('/api/bridge/status', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
-    const session = bridgeSessions.get(pairId);
-    if (!session || !tokensMatch(session.token, token)) {
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
       res.status(401).json({ error: 'Invalid bridge credentials.' });
       return;
     }
-    const connected = session.lastSeen > 0 && Date.now() - session.lastSeen < 15000;
-    res.json({
-      connected,
-      lastSeen: session.lastSeen ? new Date(session.lastSeen).toISOString() : undefined,
-      agentPlatform: session.agentPlatform,
-      agentHostname: session.agentHostname,
-      allowedFolders: session.allowedFolders || [],
-      pcFiles: session.pcFiles || [],
-      pendingCount: session.queue.length,
-      recentExecutions: session.recentExecutions,
-    });
+    res.json(buildBridgeStatusPayload(session));
   });
 
   app.post('/api/bridge/enqueue', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
-    const session = bridgeSessions.get(pairId);
-    if (!session || !tokensMatch(session.token, token)) {
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
       res.status(401).json({ error: 'Invalid bridge credentials.' });
       return;
     }
@@ -2388,8 +2614,8 @@ async function startServer() {
 
   app.get('/api/bridge/poll', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
-    const session = bridgeSessions.get(pairId);
-    if (!session || !tokensMatch(session.token, token)) {
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
       res.status(401).json({ error: 'Invalid bridge credentials.' });
       return;
     }
@@ -2413,8 +2639,8 @@ async function startServer() {
 
   app.post('/api/bridge/ack', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
-    const session = bridgeSessions.get(pairId);
-    if (!session || !tokensMatch(session.token, token)) {
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
       res.status(401).json({ error: 'Invalid bridge credentials.' });
       return;
     }
@@ -3220,14 +3446,19 @@ async function executeAction(action) {
   return { id: action.id, ok: true, summary: \`PC acknowledged: \${action.summary}\` };
 }
 
+let consecutiveErrors = 0;
+
 async function pollLoop() {
+  let nextDelayMs = 1200;
   try {
     const foldersParam = cfg.allowedRoots.join('|');
     const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}&platform=\${encodeURIComponent(platform)}&hostname=\${encodeURIComponent(hostname)}&folders=\${encodeURIComponent(foldersParam)}\`;
     const res = await fetch(url, {
       headers: { Authorization: \`Bearer \${cfg.token}\` },
+      signal: AbortSignal.timeout(10000),
     });
     if (res.ok) {
+      consecutiveErrors = 0;
       const data = await res.json();
       if (Array.isArray(data.actions) && data.actions.length > 0) {
         const results = [];
@@ -3244,16 +3475,24 @@ async function pollLoop() {
             Authorization: \`Bearer \${cfg.token}\`,
           },
           body: JSON.stringify({ results }),
+          signal: AbortSignal.timeout(10000),
         });
       }
     } else if (res.status === 401) {
-      console.error('[TOSH PC Agent] Pairing expired or unpaired. Generate a new pair token in TOSH Settings.');
+      console.error('[TOSH PC Agent] Pairing was unpaired or reset. Generate a new pair token in TOSH Settings.');
       process.exit(1);
+    } else {
+      consecutiveErrors++;
+      nextDelayMs = Math.min(5000, 1500 + consecutiveErrors * 500);
     }
   } catch (err) {
-    console.warn('[TOSH PC Agent] Poll error:', err?.message || err);
+    consecutiveErrors++;
+    nextDelayMs = Math.min(5000, 1500 + consecutiveErrors * 500);
+    if (consecutiveErrors === 1 || consecutiveErrors % 12 === 0) {
+      console.warn('[TOSH PC Agent] Waiting for network/server:', err?.message || err);
+    }
   }
-  setTimeout(pollLoop, 1200);
+  setTimeout(pollLoop, nextDelayMs);
 }
 
 console.log(\`TOSH PC Companion Agent v3.0 online (\${hostname} · \${platform})\`);
