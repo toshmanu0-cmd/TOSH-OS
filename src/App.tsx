@@ -223,9 +223,11 @@ export default function App() {
   const lastSpokenTextRef = useRef('');
   const speechEndGraceUntilRef = useRef(0);
   const sendCommandRef = useRef<
-    ((overrideText?: string, overrideApps?: AppModule[], screenFrameOverride?: string | null) => Promise<void>) | null
+    ((overrideText?: string, overrideApps?: AppModule[], screenFrameOverride?: string | null, voiceConfidence?: number) => Promise<void>) | null
   >(null);
+  const speakTextRef = useRef<((text: string, voiceOverride?: SystemSettings['voiceName']) => Promise<void>) | null>(null);
   const stopSpeakingRef = useRef<(() => void) | null>(null);
+  const pollBridgeNowRef = useRef<(() => void) | null>(null);
   const bridgePatchQueueRef = useRef<Record<string, unknown>>({});
   const bridgePatchTimerRef = useRef<number | null>(null);
   const lastHardwarePushAtRef = useRef<Partial<Record<keyof SystemSettings, number>>>({});
@@ -355,6 +357,7 @@ export default function App() {
   useEffect(() => {
     if (!pairing) {
       setBridgeStatus(null);
+      pollBridgeNowRef.current = null;
       return;
     }
     let cancelled = false;
@@ -381,15 +384,19 @@ export default function App() {
         if (cancelled) return;
         setBridgeStatus(data);
 
-        // Append newly arrived PC execution outputs to the interactive terminal buffer
+        // Append newly arrived PC execution outputs to the terminal & surface failures to conversation
         if (Array.isArray(data.recentExecutions)) {
           const fresh = [...data.recentExecutions]
             .reverse()
             .filter((ex) => !seenBridgeExecIdsRef.current.has(ex.id));
           if (fresh.length > 0) {
             const newLines: string[] = [];
+            const failedAlerts: string[] = [];
             for (const ex of fresh) {
               seenBridgeExecIdsRef.current.add(ex.id);
+              if (!ex.ok) {
+                failedAlerts.push(ex.summary || 'PC command could not complete.');
+              }
               if (ex.output || !ex.ok || ex.summary.startsWith('Host ') || ex.summary.startsWith('Network ')) {
                 newLines.push(`${ex.ok ? '[pc]' : '[warn]'} ${ex.summary}`);
                 if (ex.output) {
@@ -399,6 +406,21 @@ export default function App() {
             }
             if (newLines.length > 0) {
               setTerminalLines((prev) => [...prev, ...newLines].slice(-120));
+            }
+            if (failedAlerts.length > 0) {
+              const alertMsg = failedAlerts.join(' ');
+              setTurns((prev) => [
+                ...prev,
+                {
+                  id: `pc-warn-${Date.now()}`,
+                  role: 'tosh',
+                  text: alertMsg,
+                  timestamp: nowTimeStr(),
+                  deviceTarget: 'pc',
+                  needsClarification: true,
+                },
+              ]);
+              void speakTextRef.current?.(alertMsg);
             }
           }
         }
@@ -414,10 +436,14 @@ export default function App() {
         // Ignore transient poll errors
       }
     };
+    pollBridgeNowRef.current = () => {
+      void pollStatus();
+    };
     void pollStatus();
     const id = setInterval(() => void pollStatus(), 3000);
     return () => {
       cancelled = true;
+      pollBridgeNowRef.current = null;
       clearInterval(id);
     };
   }, [filesAuthorized, pairing]);
@@ -733,6 +759,7 @@ export default function App() {
     },
     [activeSettings.voiceMuted, activeSettings.voiceName, activeSettings.volume, stopSpeaking]
   );
+  speakTextRef.current = speakText;
 
   // Render clean state-aware viewport snapshot onto a canvas as fallback or direct screen capture
   const captureDeviceViewportFrame = useCallback((): string | null => {
@@ -788,6 +815,9 @@ export default function App() {
       const accessedIds = new Set<AppId>();
 
       for (const act of actions) {
+        if (act.status === 'failed') {
+          continue;
+        }
         accessedIds.add(act.appId);
         const p = act.payload;
 
@@ -1307,7 +1337,9 @@ export default function App() {
 
       // Forward PC actions to paired PC Companion Agent (even if initiated from Phone PWA)
       if (pairing) {
-        const pcActions = actions.filter((a) => a.payload.targetDevice !== 'phone');
+        const pcActions = actions.filter(
+          (a) => a.status !== 'failed' && a.payload.targetDevice !== 'phone'
+        );
         if (pcActions.length > 0) {
           void fetch(`/api/bridge/enqueue?pairId=${encodeURIComponent(pairing.pairId)}`, {
             method: 'POST',
@@ -1318,12 +1350,21 @@ export default function App() {
               ...(pairing.token ? { 'X-Bridge-Token': pairing.token } : {}),
             },
             body: JSON.stringify({ actions: pcActions }),
-          }).catch(() => {});
+          })
+            .then((r) => {
+              if (r.ok) {
+                window.setTimeout(() => pollBridgeNowRef.current?.(), 750);
+                window.setTimeout(() => pollBridgeNowRef.current?.(), 1750);
+              }
+            })
+            .catch(() => {});
         }
       }
 
       // Forward Phone actions to configured Android Tasker/MacroDroid webhook if provided
-      const phoneActions = actions.filter((a) => a.payload.targetDevice === 'phone');
+      const phoneActions = actions.filter(
+        (a) => a.status !== 'failed' && a.payload.targetDevice === 'phone'
+      );
       if (phoneActions.length > 0 && /^https?:\/\//i.test(phoneBridge.androidWebhookUrl.trim())) {
         void fetch(phoneBridge.androidWebhookUrl.trim(), {
           method: 'POST',
@@ -1340,7 +1381,8 @@ export default function App() {
     async (
       overrideText?: string,
       overrideApps?: AppModule[],
-      screenFrameOverride?: string | null
+      screenFrameOverride?: string | null,
+      voiceConfidence?: number
     ) => {
       const prompt = (overrideText ?? inputValue).trim();
       const frameToSend = screenFrameOverride !== undefined ? screenFrameOverride : attachedScreenFrame;
@@ -1424,6 +1466,9 @@ export default function App() {
             })),
             replyStyle: activeSettings.replyStyle || 'concise',
             deviceTelemetry: telemetry,
+            pcBridgeConnected: Boolean(bridgeStatus?.connected),
+            allowedPcFolders: bridgeStatus?.allowedFolders || [],
+            ...(typeof voiceConfidence === 'number' ? { voiceConfidence } : {}),
             screenFrame: frameToSend || undefined,
           }),
         });
@@ -1441,6 +1486,7 @@ export default function App() {
           citations?: Array<{ title: string; uri: string }>;
           actionLinks?: ActionLink[];
           suggestions?: string[];
+          needsClarification?: boolean;
           error?: string;
         }>(res);
 
@@ -1452,10 +1498,14 @@ export default function App() {
           applyExecutedActions(data.executedActions);
         }
 
+        const replyText =
+          data.replyText ||
+          "I didn't catch a clear action from that — could you repeat what you'd like me to do?";
+
         const toshTurn: ConversationTurn = {
           id: `t-${Date.now()}`,
           role: 'tosh',
-          text: data.replyText || 'Done.',
+          text: replyText,
           timestamp: nowTimeStr(),
           deviceTarget,
           executedActions: data.executedActions,
@@ -1463,12 +1513,13 @@ export default function App() {
           citations: data.citations,
           actionLinks: data.actionLinks,
           suggestions: data.suggestions,
+          needsClarification: data.needsClarification,
         };
 
         setTurns((prev) => [...prev, toshTurn]);
 
-        if (data.replyText) {
-          void speakText(data.replyText);
+        if (replyText) {
+          void speakText(replyText);
         }
       } catch (err) {
         const isTimeout = err instanceof Error && err.name === 'AbortError';
@@ -1499,6 +1550,8 @@ export default function App() {
       applyExecutedActions,
       apps,
       attachedScreenFrame,
+      bridgeStatus?.allowedFolders,
+      bridgeStatus?.connected,
       contacts,
       deviceTarget,
       emails,
@@ -1640,8 +1693,9 @@ export default function App() {
             continuous: boolean;
             onresult: (ev: {
               resultIndex: number;
-              results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+              results: ArrayLike<{ isFinal: boolean; 0: { transcript: string; confidence?: number } }>;
             }) => void;
+            onnomatch?: () => void;
             onerror: (ev?: { error?: string }) => void;
             onend: () => void;
             start: () => void;
@@ -1659,6 +1713,7 @@ export default function App() {
             for (let i = startIdx; i < ev.results.length; i++) {
               const res = ev.results[i];
               const chunk = (res[0]?.transcript || '').trim();
+              const confidence = typeof res[0]?.confidence === 'number' ? res[0].confidence : undefined;
               if (!chunk) continue;
 
               if (res.isFinal) {
@@ -1672,7 +1727,7 @@ export default function App() {
                 stopSpeakingRef.current?.();
                 setInputValue('');
                 if (!stopOnly) {
-                  void sendCommandRef.current?.(chunk);
+                  void sendCommandRef.current?.(chunk, undefined, undefined, confidence);
                 }
               } else {
                 interim += (interim ? ' ' : '') + chunk;
@@ -1689,6 +1744,23 @@ export default function App() {
                 stopSpeakingRef.current?.();
               }
             }
+          };
+
+          rec.onnomatch = () => {
+            if (!keepListeningRef.current || isSpeakingRef.current || isProcessingRef.current) return;
+            const promptMsg = "I didn't catch that clearly — please repeat your command.";
+            setTurns((prev) => [
+              ...prev,
+              {
+                id: `clarify-${Date.now()}`,
+                role: 'tosh',
+                text: promptMsg,
+                timestamp: nowTimeStr(),
+                deviceTarget,
+                needsClarification: true,
+              },
+            ]);
+            void speakTextRef.current?.(promptMsg);
           };
 
           rec.onerror = (ev) => {

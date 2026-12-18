@@ -235,6 +235,8 @@ export function ToshConsole({
                 className={`text-sm leading-relaxed ${
                   turn.error
                     ? 'text-red-600 dark:text-red-400'
+                    : turn.needsClarification
+                    ? 'text-amber-800 dark:text-amber-300'
                     : turn.role === 'user'
                     ? 'text-slate-900 dark:text-[#F3F5F8]'
                     : 'text-slate-700 dark:text-slate-200'
@@ -255,15 +257,27 @@ export function ToshConsole({
                 </button>
               )}
 
-              {/* Executed Tool Actions */}
+              {/* Executed / Failed / Queued Tool Actions */}
               {turn.executedActions && turn.executedActions.length > 0 && (
                 <div className="space-y-2">
                   <div className="rounded-lg border border-slate-200 bg-slate-50/80 divide-y divide-slate-200 dark:border-white/10 dark:bg-white/[0.03] dark:divide-white/10">
                     {turn.executedActions.map((act) => (
                       <div key={act.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
                         <span className="text-slate-800 dark:text-slate-200 truncate">{act.summary}</span>
-                        <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400 shrink-0 tabular-nums">
-                          Executed
+                        <span
+                          className={`font-mono text-[11px] shrink-0 tabular-nums ${
+                            act.status === 'failed'
+                              ? 'text-red-600 dark:text-red-400'
+                              : act.status === 'queued'
+                              ? 'text-sky-600 dark:text-sky-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {act.status === 'failed'
+                            ? 'Not Found'
+                            : act.status === 'queued'
+                            ? 'Sent to PC'
+                            : 'Executed'}
                         </span>
                       </div>
                     ))}

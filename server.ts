@@ -549,7 +549,13 @@ async function generateWithGroq(params: {
 }
 
 function buildActionSummary(
-  executedActions: Array<{ tool: string; summary: string; payload: Record<string, unknown> }>,
+  executedActions: Array<{
+    tool: string;
+    summary: string;
+    status?: 'executed' | 'failed' | 'queued';
+    reason?: string;
+    payload: Record<string, unknown>;
+  }>,
   authorizationRequests: Array<{ appName: string }>,
   webSummaries: string[]
 ): string {
@@ -559,15 +565,21 @@ function buildActionSummary(
     parts.push(webSummaries.join('\n\n'));
   }
 
-  const nonWeb = executedActions.filter(
+  const succeededOrQueued = executedActions.filter(
     (a) =>
+      a.status !== 'failed' &&
       a.tool !== 'web_research' &&
       a.tool !== 'get_weather' &&
       a.tool !== 'calculate_or_convert' &&
       !(a.tool === 'organize_files' && a.payload?.action === 'read_file')
   );
-  if (nonWeb.length > 0) {
-    parts.push(nonWeb.map((a) => a.summary).join('. ') + '.');
+  if (succeededOrQueued.length > 0) {
+    parts.push(succeededOrQueued.map((a) => a.summary).join('. ') + '.');
+  }
+
+  const failedOnly = executedActions.filter((a) => a.status === 'failed');
+  if (failedOnly.length > 0 && webSummaries.length === 0) {
+    parts.push(failedOnly.map((a) => a.reason || a.summary).join(' '));
   }
 
   if (authorizationRequests.length > 0) {
@@ -576,7 +588,79 @@ function buildActionSummary(
     );
   }
 
-  return parts.join(' ').trim() || 'Completed the requested operations.';
+  return (
+    parts.join(' ').trim() ||
+    "I didn't catch a clear action to run — could you repeat what you'd like me to do?"
+  );
+}
+
+function detectUnclearCommand(
+  prompt: string,
+  hasScreenFrame: boolean,
+  voiceConfidence?: number
+): { unclear: true; reason: string } | { unclear: false } {
+  if (hasScreenFrame) return { unclear: false };
+  const cleaned = prompt.trim();
+  const normalized = cleaned.toLowerCase().replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return { unclear: true, reason: "I didn't hear anything clearly — please repeat your command." };
+  }
+
+  const crispShortAllow =
+    /^(?:stop|pause|play|resume|mute|unmute|next|previous|skip|status|help|cancel|hello|hi|hey|yes|no|thanks|thank you|scan|ls|dir|pwd|date|time|briefing|lock)$/;
+
+  if (
+    typeof voiceConfidence === 'number' &&
+    voiceConfidence > 0 &&
+    voiceConfidence < 0.42 &&
+    !crispShortAllow.test(normalized)
+  ) {
+    return {
+      unclear: true,
+      reason: `I wasn't sure I heard that clearly ("${cleaned}"). Could you repeat it?`,
+    };
+  }
+
+  const fillerNoise = /^(?:uh+|um+|hmm+|erm+|ah+|eh+|oh+|like|well|so|wait|huh|what|sorry|pardon)$/;
+  if (fillerNoise.test(normalized)) {
+    return {
+      unclear: true,
+      reason: "I didn't catch a command — please repeat what you'd like me to do.",
+    };
+  }
+
+  const incompleteCommand =
+    /^(?:open|close|launch|start|delete|remove|erase|rename|move|edit|modify|update|change|read|show|check|find|call|dial|text|message|whatsapp|send|email|set|turn|adjust|increase|decrease|create|make|write|play)\s*(?:the|a|an|my|this|that|file|app|software|folder|contact|it)?$/;
+  if (incompleteCommand.test(normalized)) {
+    return {
+      unclear: true,
+      reason: `It sounds like your command got cut off after "${cleaned}". Please repeat with the full name or detail.`,
+    };
+  }
+
+  return { unclear: false };
+}
+
+function findClosestFileMatches(
+  query: string,
+  files: Array<{ name: string; folder?: string }>
+): string[] {
+  const q = query.trim().toLowerCase().replace(/\.[a-z0-9]+$/i, '');
+  if (!q || files.length === 0) return [];
+  const tokens = q.split(/[\s._-]+/).filter((t) => t.length >= 2);
+  const scored = files
+    .map((f) => {
+      const n = f.name.toLowerCase();
+      let score = 0;
+      if (n.includes(q)) score += 10;
+      for (const t of tokens) {
+        if (n.includes(t)) score += 3;
+      }
+      return { label: f.folder ? `${f.name} (${f.folder})` : f.name, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  return scored.slice(0, 3).map((s) => s.label);
 }
 
 function extractReadableError(err: unknown): string {
@@ -1415,6 +1499,10 @@ interface CommandRequestBody {
   userMemory?: Array<{ key: string; value: string; category: string }>;
   replyStyle?: 'concise' | 'detailed';
   deviceTelemetry?: Record<string, unknown>;
+  pcBridgeConnected?: boolean;
+  allowedPcFolders?: string[];
+  runningApps?: Array<{ processName: string; title: string }>;
+  voiceConfidence?: number;
   screenFrame?: string;
 }
 
@@ -1447,11 +1535,33 @@ async function startServer() {
         return;
       }
 
+      const clarityCheck = detectUnclearCommand(
+        prompt,
+        Boolean(body.screenFrame),
+        body.voiceConfidence
+      );
+      if (clarityCheck.unclear) {
+        res.json({
+          replyText: clarityCheck.reason,
+          executedActions: [],
+          authorizationRequests: [],
+          citations: [],
+          actionLinks: [],
+          needsClarification: true,
+          suggestions: ['Show device status', 'Scan permitted folders', 'Give me my daily briefing'],
+          modelUsed: 'clarity-guard',
+        });
+        return;
+      }
+
       const nvidiaKey = getNvidiaApiKey();
       const groqKey = getGroqApiKey();
       const deviceTarget = body.deviceTarget === 'phone' ? 'phone' : 'pc';
       const apps = Array.isArray(body.apps) ? body.apps : [];
       const appMap = new Map<string, AppPayloadItem>(apps.map((a) => [a.id, a]));
+      const pcBridgeConnected = Boolean(body.pcBridgeConnected);
+      const allowedPcFolders = Array.isArray(body.allowedPcFolders) ? body.allowedPcFolders : [];
+      const runningApps = Array.isArray(body.runningApps) ? body.runningApps.slice(0, 25) : [];
 
       const filesAuthorized = appMap.get('files')?.authorized ?? true;
       const visibleFiles = filesAuthorized
@@ -1476,6 +1586,9 @@ async function startServer() {
         'Style: direct, warm-professional, intelligent, zero sci-fi clichés. Act like an executive chief of staff with full Siri-grade personal intelligence.',
         `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
+        pcBridgeConnected
+          ? `PC Companion Bridge: CONNECTED (Permitted PC folders: ${allowedPcFolders.join(', ') || 'Default Sandbox'}; Running PC windows snapshot: ${JSON.stringify(runningApps)})`
+          : 'PC Companion Bridge: DISCONNECTED (Desktop software on the physical PC and local PC-only files cannot be operated live until the user launches the PC Companion Agent in Settings).',
         ...(body.deviceTelemetry
           ? [
               `Synchronized Live Telemetry (Battery %, Battery Life/Charging, Wi-Fi/Cellular/Bluetooth/Bridge/Server Connections, Live Clock & Timezone): ${JSON.stringify(
@@ -1494,11 +1607,12 @@ async function startServer() {
         '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/create/edit/delete files from device storage or check storage space (`organize_files`), control or edit content inside apps (`mail`, `calendar`, `notes`, `media`, `terminal`) OR real PC desktop software (`control_app` with `appId: "pc_app"`, commands `list_running_apps`, `open_software`, `close_software`, `modify_app_content`), manage phone contacts (`manage_contacts`), place phone calls / SMS / WhatsApp to contacts by name or number (`launch_shortcut_action`), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch Maps/URLs/apps, ALWAYS call the corresponding function tools.',
         '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` and clearly tell the user you paused pending their authorization.',
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
-        '4. When the user asks to read, edit, or delete a file in storage, match the exact `id`, `name`, and `pcPath` from `Permitted Files` and call `organize_files` with `action: "read_file" | "update_file" | "delete"`.',
+        '4. When the user asks to read, edit, open, or delete a file in storage, match ONLY exact existing items (`id`, `name`, `pcPath`) from `Permitted Files` and call `organize_files`. If the requested file is NOT in `Permitted Files`, ALWAYS reply in clear text stating the exact file name was not found in permitted storage (suggesting close matches if present) — never claim it succeeded and never return an empty reply.',
         '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
-        '6. When asked to access or modify content inside an external desktop application (e.g. Notepad, VS Code, Word, browser doc), call `control_app` with `appId: "pc_app"` (`open_software` / `list_running_apps` / `modify_app_content`) and/or update backing files via `organize_files` (`update_file`).',
-        '7. When the user asks to call, text, or WhatsApp someone on a phone, match their name or relation against `Phone Contacts Directory` (or `User Personal Memory`) and call `launch_shortcut_action` with `call_phone`, `send_sms`, or `send_whatsapp`.',
-        `8. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
+        '6. When asked to access or modify content inside an external desktop application (e.g. Notepad, VS Code, Word, browser doc), check if PC Companion Bridge is CONNECTED. If disconnected, clearly tell the user the PC Bridge is offline and needs to be started in Settings — do NOT pretend you opened or modified desktop software.',
+        '7. When the user asks to call, text, or WhatsApp someone on a phone, match their name or relation against `Phone Contacts Directory` (or `User Personal Memory`) and call `launch_shortcut_action` with `call_phone`, `send_sms`, or `send_whatsapp`. If they have no saved phone number, tell the user honestly.',
+        '8. HONESTY & REPEAT CLARITY: NEVER say "Completed the requested operations" or invent fake success when a file/app/contact does not exist, a command is vague or cut off, or the bridge is disconnected. Explain plainly what was not found or ask the user to repeat clearly.',
+        `9. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
       ].join('\n');
 
       const executedActions: Array<{
@@ -1506,6 +1620,8 @@ async function startServer() {
         tool: string;
         appId: string;
         summary: string;
+        status?: 'executed' | 'failed' | 'queued';
+        reason?: string;
         payload: Record<string, unknown>;
         timestamp: string;
       }> = [];
@@ -1519,6 +1635,7 @@ async function startServer() {
       const citations: Array<{ title: string; uri: string }> = [];
       const actionLinks: Array<{ label: string; url: string; kind: 'maps' | 'call' | 'sms' | 'whatsapp' | 'web' | 'mail' }> = [];
       const webSummaries: string[] = [];
+      let needsClarification = false;
 
       let modelUsed = '';
       let calls: NormalizedToolCall[] = [];
@@ -1808,11 +1925,58 @@ async function startServer() {
             }
 
             const isCommsAction = ['call_phone', 'send_sms', 'send_whatsapp'].includes(actType);
+            let shortcutStatus: 'executed' | 'failed' | 'queued' = 'executed';
+            let shortcutReason: string | undefined;
+            let shortcutSummary = generatedUrl ? label : isCommsAction ? `Phone number not found for "${target}"` : `Launch ${target}`;
+
+            if (isCommsAction && !generatedUrl) {
+              shortcutStatus = 'failed';
+              shortcutReason = `No phone number saved for "${target}".`;
+            } else if (actType === 'open_app') {
+              const lowerTarget = target.toLowerCase();
+              const workspaceIds = new Set([
+                'settings',
+                'files',
+                'vision',
+                'terminal',
+                'browser',
+                'calendar',
+                'media',
+                'mail',
+                'notes',
+                'phone',
+                'pc_app',
+              ]);
+              if (!target) {
+                shortcutStatus = 'failed';
+                shortcutSummary = 'No app name specified';
+                shortcutReason = 'Specify which app you would like me to open.';
+                webSummaries.push(shortcutReason);
+              } else if (!workspaceIds.has(lowerTarget)) {
+                if (deviceTarget === 'phone') {
+                  shortcutStatus = 'failed';
+                  shortcutSummary = `App "${target}" was not found on Phone`;
+                  shortcutReason = `I couldn't find "${target}" in your Phone apps.`;
+                  webSummaries.push(shortcutReason);
+                } else if (!pcBridgeConnected) {
+                  shortcutStatus = 'failed';
+                  shortcutSummary = `PC Bridge offline — cannot open "${target}"`;
+                  shortcutReason = `I couldn't open "${target}" because the PC Companion Agent is not connected. Open Settings to connect it.`;
+                  webSummaries.push(shortcutReason);
+                } else {
+                  shortcutStatus = 'queued';
+                  shortcutSummary = `Sent request to open ${target} on PC`;
+                }
+              }
+            }
+
             executedActions.push({
               id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               tool: callName,
               appId: isCommsAction ? 'phone' : 'browser',
-              summary: generatedUrl ? label : isCommsAction ? `Lookup contact "${target}"` : `Launch ${target}`,
+              summary: shortcutSummary,
+              status: shortcutStatus,
+              ...(shortcutReason ? { reason: shortcutReason } : {}),
               payload: {
                 action: actType,
                 target,
@@ -1960,6 +2124,9 @@ async function startServer() {
 
           let resolvedPayload: Record<string, unknown> = { ...args, targetDevice: args.targetDevice || deviceTarget };
           let summary = `Executed ${callName}`;
+          let actionStatus: 'executed' | 'failed' | 'queued' = 'executed';
+          let actionReason: string | undefined;
+
           if (callName === 'update_system_setting') {
             const changes: string[] = [];
             if (typeof args.brightness === 'number') changes.push(`brightness to ${args.brightness}%`);
@@ -1973,20 +2140,33 @@ async function startServer() {
             if (typeof args.powerMode === 'string') changes.push(`${args.powerMode} power mode`);
             if (typeof args.activeWindow === 'string') changes.push(`opened ${args.activeWindow}`);
             const targetLabel = String(args.targetDevice || deviceTarget).toUpperCase();
-            summary =
-              changes.length > 0
-                ? `Set ${changes.join(', ')} on ${targetLabel}`
-                : `Updated system settings on ${targetLabel}`;
+            if (changes.length === 0) {
+              actionStatus = 'failed';
+              actionReason = 'No recognizable setting value was provided. Please repeat which setting you want to change.';
+              summary = 'No setting specified';
+              webSummaries.push(actionReason);
+            } else {
+              summary = `Set ${changes.join(', ')} on ${targetLabel}`;
+            }
           } else if (callName === 'organize_files') {
-            const ops = Array.isArray(args.operations) ? args.operations.length : 1;
-            const lookupKey = String(args.fileId || args.deleteFileId || args.fileName || '').toLowerCase();
-            const match = (body.files || []).find(
+            const ops = Array.isArray(args.operations) ? args.operations : [];
+            const rawTargetName = String(args.fileName || args.fileId || args.deleteFileId || args.pcPath || '').trim();
+            const lookupKey = String(args.fileId || args.deleteFileId || args.fileName || '').trim().toLowerCase();
+            const stripExt = (n: string) => n.toLowerCase().replace(/\.[a-z0-9]+$/i, '');
+            const allFiles = body.files || [];
+            let match = allFiles.find(
               (f) =>
                 (args.fileId && f.id === args.fileId) ||
                 (args.deleteFileId && f.id === args.deleteFileId) ||
                 (args.pcPath && f.pcPath === args.pcPath) ||
                 (lookupKey && f.name.toLowerCase() === lookupKey)
             );
+            if (!match && lookupKey) {
+              const noExtMatches = allFiles.filter((f) => stripExt(f.name) === stripExt(lookupKey));
+              if (noExtMatches.length === 1) {
+                match = noExtMatches[0];
+              }
+            }
             if (match) {
               resolvedPayload = {
                 ...resolvedPayload,
@@ -1996,28 +2176,76 @@ async function startServer() {
                 ...(match.pcPath ? { pcPath: match.pcPath } : {}),
               };
             }
-            if (args.action === 'read_file') {
-              summary = `Read file ${match?.name || String(args.fileName || args.fileId || '')}`;
-              if (match?.previewText && !finalText) {
+
+            const fileAct = String(args.action || '');
+            const requiresExistingFile = ['read_file', 'open_file', 'delete', 'update_file'].includes(fileAct);
+            if (requiresExistingFile && !match) {
+              actionStatus = 'failed';
+              const closest = findClosestFileMatches(rawTargetName, allFiles);
+              const closestHint = closest.length > 0 ? ` Closest matches: ${closest.join(', ')}.` : '';
+              const bridgeHint =
+                !pcBridgeConnected && deviceTarget === 'pc'
+                  ? ' Your PC Companion Bridge is also offline, so only browser/virtual files are visible.'
+                  : '';
+              actionReason = rawTargetName
+                ? `File "${rawTargetName}" was not found in your permitted storage.${closestHint}${bridgeHint}`
+                : 'No filename was specified. Please repeat the exact file name.';
+              summary = rawTargetName ? `File not found: ${rawTargetName}` : 'No file specified';
+              webSummaries.push(actionReason);
+            } else if (match?.source === 'pc' && !pcBridgeConnected && ['delete', 'update_file', 'open_file'].includes(fileAct)) {
+              actionStatus = 'failed';
+              actionReason = `Cannot ${fileAct.replace('_', ' ')} PC file "${match.name}" because the PC Companion Bridge is disconnected.`;
+              summary = `PC Bridge offline — ${match.name} unchanged`;
+              webSummaries.push(actionReason);
+            } else if (fileAct === 'read_file') {
+              summary = `Read file ${match!.name}`;
+              if (match?.previewText) {
                 webSummaries.push(`${match.name}:\n${match.previewText.slice(0, 600)}`);
               }
-            } else if (args.action === 'scan_files') {
-              summary = 'Scanned permitted folders';
-            } else if (args.action === 'storage_info') {
+            } else if (fileAct === 'scan_files') {
+              if (deviceTarget === 'pc' && !pcBridgeConnected) {
+                actionStatus = 'failed';
+                actionReason = 'PC Companion Bridge is not connected — connect it in Settings to scan your PC folders.';
+                summary = 'PC Bridge offline — scan skipped';
+                webSummaries.push(actionReason);
+              } else {
+                summary = pcBridgeConnected ? 'Scanning permitted PC folders' : 'Scanned permitted storage';
+              }
+            } else if (fileAct === 'storage_info') {
               summary = 'Checked device storage usage';
-            } else if (args.action === 'open_file') {
-              summary = `Opened ${match?.name || String(args.fileName || args.fileId || 'file')}`;
-            } else if (args.action === 'delete') {
-              summary = `Deleted ${match?.name || String(args.fileName || args.deleteFileId || 'file')} from storage`;
-            } else if (args.action === 'update_file') {
-              summary = `Modified contents of ${match?.name || String(args.fileName || args.fileId || 'file')}`;
+            } else if (fileAct === 'open_file') {
+              summary = `Opened ${match!.name}`;
+            } else if (fileAct === 'delete') {
+              summary = match!.source === 'pc' ? `Sent delete request for ${match!.name}` : `Deleted ${match!.name} from storage`;
+              if (match!.source === 'pc') actionStatus = 'queued';
+            } else if (fileAct === 'update_file') {
+              summary = `Modified contents of ${match!.name}`;
+            } else if (fileAct === 'batch_move' || fileAct === 'rename') {
+              const validCount = ops.filter((op: { fileId?: string }) =>
+                allFiles.some((f) => f.id === op?.fileId)
+              ).length;
+              if (validCount === 0) {
+                actionStatus = 'failed';
+                actionReason = 'No matching files were found in permitted storage to organize.';
+                summary = 'No matching files found';
+                webSummaries.push(actionReason);
+              } else {
+                summary = `Organized ${validCount} file${validCount === 1 ? '' : 's'}`;
+              }
+            } else if (fileAct === 'create_file') {
+              if (!String(args.fileName || '').trim()) {
+                actionStatus = 'failed';
+                actionReason = 'No file name was given for creating a file. Please repeat the file name.';
+                summary = 'Missing file name';
+                webSummaries.push(actionReason);
+              } else {
+                summary = `Created ${String(args.fileName)}`;
+              }
             } else {
-              summary =
-                args.action === 'batch_move'
-                  ? `Organized ${ops} file${ops === 1 ? '' : 's'}`
-                  : args.action === 'create_file'
-                  ? `Created ${String(args.fileName || 'file')}`
-                  : `Updated files (${String(args.action)})`;
+              actionStatus = 'failed';
+              actionReason = `Unsupported file operation "${fileAct}".`;
+              summary = actionReason;
+              webSummaries.push(actionReason);
             }
           } else if (callName === 'manage_timer_alarm') {
             const act = String(args.action || 'set_timer');
@@ -2027,8 +2255,15 @@ async function startServer() {
                 (Number(args.hours || 0) * 3600) +
                 (Number(args.minutes || 0) * 60) +
                 Number(args.seconds || 0);
-              const mins = Math.round(totalSec / 60);
-              summary = `Set timer "${label}" for ${totalSec >= 60 ? `${mins}m` : `${totalSec}s`}`;
+              if (totalSec <= 0) {
+                actionStatus = 'failed';
+                actionReason = 'Please specify a timer duration, like 5 minutes or 30 seconds.';
+                summary = 'Missing timer duration';
+                webSummaries.push(actionReason);
+              } else {
+                const mins = Math.round(totalSec / 60);
+                summary = `Set timer "${label}" for ${totalSec >= 60 ? `${mins}m` : `${totalSec}s`}`;
+              }
             } else if (act === 'set_alarm') {
               summary = `Set alarm "${label}" for ${String(args.alarmTime || '07:00')}`;
             } else if (act === 'cancel_timer') {
@@ -2063,17 +2298,35 @@ async function startServer() {
                 : `Triggered routine "${String(args.name || 'Routine')}"`;
           } else if (callName === 'control_app') {
             if (requiredAppId === 'pc_app') {
-              const target = String(args.targetApp || 'desktop software');
-              if (args.command === 'modify_app_content') {
-                summary = `Modified content inside ${target}`;
-              } else if (args.command === 'open_software') {
-                summary = `Opened ${target}`;
-              } else if (args.command === 'close_software') {
-                summary = `Closed ${target}`;
-              } else if (args.command === 'list_running_apps') {
-                summary = 'Listed running desktop software';
+              const target = String(args.targetApp || '').trim();
+              const cmdName = String(args.command || '');
+              if (!pcBridgeConnected) {
+                actionStatus = 'failed';
+                actionReason = `PC Companion Bridge is offline, so I couldn't run "${cmdName.replace(/_/g, ' ')}"${target ? ` on ${target}` : ''}. Open Settings to start the Windows Launcher.`;
+                summary = `PC Bridge offline${target ? `: ${target}` : ''}`;
+                webSummaries.push(actionReason);
+              } else if (['open_software', 'close_software', 'modify_app_content'].includes(cmdName) && !target) {
+                actionStatus = 'failed';
+                actionReason = 'No desktop app name was specified. Please repeat which app you want to control.';
+                summary = 'No desktop app specified';
+                webSummaries.push(actionReason);
+              } else if (cmdName === 'modify_app_content') {
+                actionStatus = 'queued';
+                summary = `Sent content edit to ${target} on PC`;
+              } else if (cmdName === 'open_software') {
+                actionStatus = 'queued';
+                summary = `Sent open request for ${target} on PC`;
+              } else if (cmdName === 'close_software') {
+                actionStatus = 'queued';
+                summary = `Sent close request for ${target} on PC`;
+              } else if (cmdName === 'list_running_apps') {
+                actionStatus = 'queued';
+                summary = 'Requested running desktop software list from PC';
               } else {
-                summary = `Desktop Software: ${String(args.command)}`;
+                actionStatus = 'failed';
+                actionReason = `Unsupported PC command "${cmdName}".`;
+                summary = actionReason;
+                webSummaries.push(actionReason);
               }
             } else {
               summary = `${appInfo?.name || requiredAppId}: ${String(args.command)}`;
@@ -2085,18 +2338,46 @@ async function startServer() {
             tool: callName,
             appId: requiredAppId,
             summary,
+            status: actionStatus,
+            ...(actionReason ? { reason: actionReason } : {}),
             payload: resolvedPayload,
             timestamp: now,
           });
         }
 
-        if (!finalText) {
+        const hasFailedAction = executedActions.some((a) => a.status === 'failed');
+        const hasQueuedPcAction = executedActions.some((a) => a.status === 'queued');
+
+        if (hasFailedAction) {
+          // Always surface honest failure reasons rather than trusting optimistic LLM text
+          finalText = buildActionSummary(executedActions, authorizationRequests, webSummaries);
+        } else if (hasQueuedPcAction && !finalText) {
+          finalText = buildActionSummary(executedActions, authorizationRequests, webSummaries);
+        } else if (!finalText) {
           finalText = buildActionSummary(executedActions, authorizationRequests, webSummaries);
         }
       }
 
       if (!finalText) {
-        finalText = 'Completed the requested operations.';
+        const namedFileMatch = prompt.match(
+          /\b(?:delete|remove|erase|open|read|edit|modify|rename|move)\s+(?:the\s+file\s+)?(["'][^"']+["']|[^\s,!?]+\.[a-z0-9]{1,8})/i
+        );
+        if (namedFileMatch?.[1]) {
+          const cleanName = namedFileMatch[1].replace(/^["']|["']$/g, '').trim();
+          const allFiles = body.files || [];
+          const found = allFiles.find((f) => f.name.toLowerCase() === cleanName.toLowerCase());
+          if (!found) {
+            const closest = findClosestFileMatches(cleanName, allFiles);
+            const closestHint = closest.length > 0 ? ` Closest matches: ${closest.join(', ')}.` : '';
+            finalText = `File "${cleanName}" was not found in your permitted storage.${closestHint}`;
+          }
+        }
+      }
+
+      if (!finalText) {
+        needsClarification = true;
+        finalText =
+          "I didn't catch a clear action from that — could you repeat what you'd like me to do?";
       }
 
       res.json({
@@ -2105,6 +2386,7 @@ async function startServer() {
         authorizationRequests,
         citations: citations.slice(0, 5),
         actionLinks,
+        needsClarification,
         suggestions: buildContextualSuggestions(executedActions, prompt),
         modelUsed,
       });
@@ -3714,45 +3996,70 @@ async function handleControlApp(p) {
 
     if (cmd === 'open_software') {
       if (!rawApp) return { ok: false, summary: 'Specify software name to open' };
-      const winAllow = {
-        notepad: ['notepad.exe', []],
-        word: ['explorer.exe', ['winword.exe']],
-        winword: ['explorer.exe', ['winword.exe']],
-        excel: ['explorer.exe', ['excel.exe']],
-        powerpoint: ['explorer.exe', ['powerpnt.exe']],
-        code: ['cmd.exe', ['/c', 'start', '', 'code']],
-        vscode: ['cmd.exe', ['/c', 'start', '', 'code']],
-        chrome: ['cmd.exe', ['/c', 'start', '', 'chrome']],
-        edge: ['cmd.exe', ['/c', 'start', '', 'msedge']],
-        firefox: ['cmd.exe', ['/c', 'start', '', 'firefox']],
-        spotify: ['cmd.exe', ['/c', 'start', '', 'spotify:']],
-        vlc: ['cmd.exe', ['/c', 'start', '', 'vlc']],
-        calculator: ['calc.exe', []],
-        calc: ['calc.exe', []],
-        paint: ['mspaint.exe', []],
-        mspaint: ['mspaint.exe', []],
-        explorer: ['explorer.exe', [cfg.sandboxDir]],
-        terminal: ['cmd.exe', ['/c', 'start', '', 'wt.exe']],
-        obsidian: ['cmd.exe', ['/c', 'start', '', 'obsidian://']],
-        slack: ['cmd.exe', ['/c', 'start', '', 'slack://']],
-        discord: ['cmd.exe', ['/c', 'start', '', 'discord://']],
+      const winExecMap = {
+        notepad: { kind: 'exe', target: 'notepad.exe' },
+        word: { kind: 'exe', target: 'winword.exe' },
+        winword: { kind: 'exe', target: 'winword.exe' },
+        excel: { kind: 'exe', target: 'excel.exe' },
+        powerpoint: { kind: 'exe', target: 'powerpnt.exe' },
+        code: { kind: 'exe', target: 'code' },
+        vscode: { kind: 'exe', target: 'code' },
+        chrome: { kind: 'exe', target: 'chrome.exe' },
+        edge: { kind: 'exe', target: 'msedge.exe' },
+        firefox: { kind: 'exe', target: 'firefox.exe' },
+        spotify: { kind: 'uri', scheme: 'spotify', target: 'spotify:' },
+        vlc: { kind: 'exe', target: 'vlc.exe' },
+        calculator: { kind: 'exe', target: 'calc.exe' },
+        calc: { kind: 'exe', target: 'calc.exe' },
+        paint: { kind: 'exe', target: 'mspaint.exe' },
+        mspaint: { kind: 'exe', target: 'mspaint.exe' },
+        explorer: { kind: 'dir', target: cfg.sandboxDir },
+        terminal: { kind: 'exe', target: 'wt.exe' },
+        obsidian: { kind: 'uri', scheme: 'obsidian', target: 'obsidian://' },
+        slack: { kind: 'uri', scheme: 'slack', target: 'slack://' },
+        discord: { kind: 'uri', scheme: 'discord', target: 'discord://' },
       };
       if (platform === 'win32') {
-        const mapped = Object.hasOwn(winAllow, appKey) ? winAllow[appKey] : null;
-        if (mapped) {
-          const r = await runSafe(mapped[0], mapped[1]);
-          return { ok: r.ok, summary: \`Opened \${rawApp} on PC\` };
+        const mapped = Object.hasOwn(winExecMap, appKey) ? winExecMap[appKey] : null;
+        if (mapped?.kind === 'dir') {
+          const r = await runSafe('explorer.exe', [mapped.target]);
+          return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp} on PC\` : \`Could not open \${rawApp} on PC\` };
         }
-        const safeExecName = rawApp.replace(/[^a-zA-Z0-9_-]/g, '');
-        if (!safeExecName) return { ok: false, summary: 'Unsupported software name' };
-        const r = await runPowerShell(\`Start-Process -FilePath $env:TOSH_LAUNCH_APP\`, { TOSH_LAUNCH_APP: safeExecName });
-        return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp} on PC\` : \`Could not find \${rawApp} on PC\` };
+        if (mapped?.kind === 'uri') {
+          const r = await runPowerShell(
+            \`$s = $env:TOSH_SCHEME; $u = $env:TOSH_URI; $exists = (Test-Path "Registry::HKEY_CLASSES_ROOT\\\\$s\\\\shell\\\\open\\\\command") -or ($null -ne (Get-AppxPackage "*$s*" -ErrorAction SilentlyContinue | Select-Object -First 1)); if (-not $exists) { exit 2 }; Start-Process -FilePath $u; 'ok'\`,
+            { TOSH_SCHEME: mapped.scheme, TOSH_URI: mapped.target }
+          );
+          return {
+            ok: r.ok,
+            summary: r.ok ? \`Opened \${rawApp} on PC\` : \`\${rawApp} is not installed or could not be found on this PC\`,
+          };
+        }
+        const safeExec = mapped?.target || rawApp.replace(/[^a-zA-Z0-9._-]/g, '');
+        if (!safeExec) return { ok: false, summary: 'Unsupported software name' };
+        const r = await runPowerShell(
+          \`$q = $env:TOSH_LAUNCH_APP; $rawName = $env:TOSH_RAW_APP; $found = Get-Command $q -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $found) { $reg = Get-ItemProperty "HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\$q","HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\$q" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($reg -and $reg.'(default)') { $found = $reg.'(default)' } }; if ($found) { $path = if ($found.Source) { $found.Source } else { [string]$found }; Start-Process -FilePath $path; 'ok'; exit 0 }; $uwp = Get-StartApps | Where-Object { $_.Name -like "*$rawName*" } | Select-Object -First 1; if ($uwp) { Start-Process "explorer.exe" ("shell:AppsFolder\\\\" + $uwp.AppID); 'ok'; exit 0 }; exit 2\`,
+          { TOSH_LAUNCH_APP: safeExec, TOSH_RAW_APP: rawApp }
+        );
+        return {
+          ok: r.ok,
+          summary: r.ok ? \`Opened \${rawApp} on PC\` : \`\${rawApp} is not installed or could not be found on this PC\`,
+        };
       }
       if (platform === 'darwin') {
+        const probe = await runSafe('open', ['-Ra', rawApp]);
+        if (!probe.ok) {
+          return { ok: false, summary: \`\${rawApp} is not installed on this Mac\` };
+        }
         const r = await runSafe('open', ['-a', rawApp]);
         return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
       }
-      const r = await runSafe(appKey.replace(/[^a-z0-9_-]/g, ''), []);
+      const binName = appKey.replace(/[^a-z0-9_-]/g, '');
+      const hasBin = await runSafe('which', [binName]);
+      if (!hasBin.ok) {
+        return { ok: false, summary: \`\${rawApp} is not installed on this PC\` };
+      }
+      const r = await runSafe(binName, []);
       return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
     }
 
@@ -3769,10 +4076,10 @@ async function handleControlApp(p) {
       }
       if (platform === 'darwin') {
         const r = await runSafe('osascript', ['-e', \`tell application "\${cleanProc.replace(/"/g, '')}" to quit\`]);
-        return { ok: r.ok, summary: r.ok ? \`Quit \${rawApp}\` : \`Could not quit \${rawApp}\` };
+        return { ok: r.ok, summary: r.ok ? \`Quit \${rawApp}\` : \`\${rawApp} is not running or could not quit\` };
       }
       const r = await runSafe('pkill', ['-f', cleanProc]);
-      return { ok: r.ok, summary: \`Closed \${rawApp}\` };
+      return { ok: r.ok, summary: r.ok ? \`Closed \${rawApp}\` : \`No running process matched \${rawApp}\` };
     }
 
     if (cmd === 'modify_app_content') {
@@ -3785,18 +4092,15 @@ async function handleControlApp(p) {
         const script = \`
 Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -AssemblyName System.Windows.Forms
-Set-Clipboard -Value $env:TOSH_CLIP_TEXT
 $w = New-Object -ComObject WScript.Shell
 $target = $env:TOSH_TARGET_APP
 if ($target) {
   $proc = Get-Process | Where-Object { $_.MainWindowTitle -ne '' -and ($_.ProcessName -like "*$target*" -or $_.MainWindowTitle -like "*$target*") } | Select-Object -First 1
-  if ($proc) {
-    try { [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id) } catch { $w.AppActivate($proc.MainWindowTitle) | Out-Null }
-    Start-Sleep -Milliseconds 350
-  } else {
-    try { $w.AppActivate($target) | Out-Null; Start-Sleep -Milliseconds 350 } catch {}
-  }
+  if (-not $proc) { exit 2 }
+  try { [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id) } catch { $w.AppActivate($proc.MainWindowTitle) | Out-Null }
+  Start-Sleep -Milliseconds 350
 }
+Set-Clipboard -Value $env:TOSH_CLIP_TEXT
 if ($env:TOSH_REPLACE_ALL -eq '1') {
   $w.SendKeys('^a')
   Start-Sleep -Milliseconds 120
@@ -3818,13 +4122,21 @@ if ($env:TOSH_SAVE_CHANGES -eq '1') {
           ok: r.ok,
           summary: r.ok
             ? \`Updated content inside \${rawApp || 'active window'}\${saveChanges ? ' & saved' : ''}\`
-            : \`Failed to inject content into \${rawApp || 'active window'}\`,
+            : rawApp
+            ? \`\${rawApp} is not currently open on your PC — open it first\`
+            : 'Failed to inject content into active window',
         };
       }
 
       if (platform === 'darwin') {
-        await runWithStdin('pbcopy', [], text);
         const safeMacApp = rawApp.replace(/"/g, '');
+        if (safeMacApp) {
+          const check = await runSafe('osascript', ['-e', \`tell application "System Events" to exists (first process whose name contains "\${safeMacApp}")\`]);
+          if (!check.ok || check.stdout.trim() !== 'true') {
+            return { ok: false, summary: \`\${rawApp} is not currently open on your Mac — open it first\` };
+          }
+        }
+        await runWithStdin('pbcopy', [], text);
         const lines = [];
         if (safeMacApp) lines.push(\`tell application "\${safeMacApp}" to activate\`, 'delay 0.35');
         lines.push('tell application "System Events"');
@@ -3842,12 +4154,17 @@ if ($env:TOSH_SAVE_CHANGES -eq '1') {
       }
 
       if (platform === 'linux') {
+        if (rawApp) {
+          const wm = await runSafe('wmctrl', ['-a', rawApp]);
+          if (!wm.ok) {
+            return { ok: false, summary: \`\${rawApp} window was not found open on your PC\` };
+          }
+        }
         await runWithStdin('xclip', ['-selection', 'clipboard'], text);
-        if (rawApp) await runSafe('wmctrl', ['-a', rawApp]);
         if (replaceAll) await runSafe('xdotool', ['key', 'ctrl+a']);
         const r = await runSafe('xdotool', ['key', 'ctrl+v']);
         if (saveChanges) await runSafe('xdotool', ['key', 'ctrl+s']);
-        return { ok: r.ok, summary: \`Updated content inside \${rawApp || 'active window'}\` };
+        return { ok: r.ok, summary: r.ok ? \`Updated content inside \${rawApp || 'active window'}\` : \`Could not send keystrokes to \${rawApp || 'active window'}\` };
       }
     }
   }

@@ -152,6 +152,8 @@ export interface ExecutedAction {
   tool: string;
   appId: AppId;
   summary: string;
+  status?: 'executed' | 'failed' | 'queued';
+  reason?: string;
   payload: Record<string, unknown>;
   timestamp: string;
 }
@@ -182,6 +184,7 @@ export interface ConversationTurn {
   citations?: Citation[];
   actionLinks?: ActionLink[];
   suggestions?: string[];
+  needsClarification?: boolean;
   error?: string;
 }
 
