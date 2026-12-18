@@ -17,6 +17,7 @@ import { ToshConsole } from './components/ToshConsole';
 import { ToshVoiceHud } from './components/ToshVoiceHud';
 import {
   INITIAL_APPS,
+  INITIAL_CONTACTS,
   INITIAL_EMAILS,
   INITIAL_EVENTS,
   INITIAL_FILES,
@@ -33,6 +34,8 @@ import {
   AppModule,
   AutomationRoutine,
   CalendarEvent,
+  CallLogEntry,
+  Contact,
   ConversationTurn,
   DailyBriefingData,
   DeviceTarget,
@@ -55,6 +58,7 @@ import {
   inferFileCategory,
   parseDurationToSeconds,
   playTimerChime,
+  sanitizeActionUrl,
 } from './utils/assistantHelpers';
 
 const STORAGE_KEY = 'tosh_os_workspace_v1';
@@ -68,6 +72,8 @@ interface PersistedWorkspace {
   events: CalendarEvent[];
   tasks: TaskItem[];
   notes: NoteItem[];
+  contacts: Contact[];
+  callHistory: CallLogEntry[];
   memoryFacts: MemoryFact[];
   routines: AutomationRoutine[];
   terminalLines: string[];
@@ -96,6 +102,8 @@ function loadInitialWorkspace(): PersistedWorkspace {
           events: parsed.events || INITIAL_EVENTS,
           tasks: parsed.tasks || INITIAL_TASKS,
           notes: parsed.notes || INITIAL_NOTES,
+          contacts: parsed.contacts || INITIAL_CONTACTS,
+          callHistory: parsed.callHistory || [],
           memoryFacts: parsed.memoryFacts || INITIAL_MEMORY,
           routines: parsed.routines || INITIAL_ROUTINES,
           terminalLines: parsed.terminalLines || [
@@ -117,6 +125,8 @@ function loadInitialWorkspace(): PersistedWorkspace {
     events: INITIAL_EVENTS,
     tasks: INITIAL_TASKS,
     notes: INITIAL_NOTES,
+    contacts: INITIAL_CONTACTS,
+    callHistory: [],
     memoryFacts: INITIAL_MEMORY,
     routines: INITIAL_ROUTINES,
     terminalLines: [
@@ -156,6 +166,8 @@ export default function App() {
   const [events, setEvents] = useState<CalendarEvent[]>(initial.events);
   const [tasks, setTasks] = useState<TaskItem[]>(initial.tasks);
   const [notes, setNotes] = useState<NoteItem[]>(initial.notes);
+  const [contacts, setContacts] = useState<Contact[]>(initial.contacts);
+  const [callHistory, setCallHistory] = useState<CallLogEntry[]>(initial.callHistory);
   const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>(initial.memoryFacts);
   const [routines, setRoutines] = useState<AutomationRoutine[]>(initial.routines);
   const [briefing, setBriefing] = useState<DailyBriefingData | null>(null);
@@ -329,6 +341,8 @@ export default function App() {
         events,
         tasks,
         notes,
+        contacts,
+        callHistory: callHistory.slice(0, 40),
         memoryFacts,
         routines,
         terminalLines: terminalLines.slice(-80),
@@ -338,7 +352,80 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, notes, memoryFacts, routines, terminalLines, actionLog]);
+  }, [deviceTarget, settingsByDevice, files, apps, emails, events, tasks, notes, contacts, callHistory, memoryFacts, routines, terminalLines, actionLog]);
+
+  const handleCallContact = useCallback(
+    (target: { id?: string; name: string; phone: string }, triggerDialer = false) => {
+      const nowStamp = nowTimeStr();
+      const digits = target.phone.replace(/[^\d+]/g, '');
+      setCallHistory((prev) => [
+        {
+          id: `call-${Date.now()}`,
+          contactId: target.id,
+          name: target.name || target.phone,
+          phone: target.phone,
+          timestamp: nowStamp,
+          targetDevice: deviceTarget,
+        },
+        ...prev.slice(0, 29),
+      ]);
+      if (target.id) {
+        setContacts((prev) =>
+          prev.map((c) => (c.id === target.id ? { ...c, lastCalled: nowStamp } : c))
+        );
+      }
+      setTerminalLines((prev) => [
+        ...prev,
+        `[phone] Calling ${target.name} (${target.phone})`,
+      ]);
+      if (triggerDialer && digits) {
+        const safeTel = sanitizeActionUrl(`tel:${digits}`);
+        if (safeTel && typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+          const link = document.createElement('a');
+          link.href = safeTel;
+          link.style.display = 'none';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        }
+      }
+    },
+    [deviceTarget]
+  );
+
+  const handleAddContact = useCallback((contact: Omit<Contact, 'id'>) => {
+    setContacts((prev) => [
+      { id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, ...contact },
+      ...prev,
+    ]);
+  }, []);
+
+  const handleUpdateContact = useCallback((contactId: string, patch: Partial<Contact>) => {
+    setContacts((prev) => prev.map((c) => (c.id === contactId ? { ...c, ...patch } : c)));
+  }, []);
+
+  const handleDeleteContact = useCallback((contactId: string) => {
+    setContacts((prev) => prev.filter((c) => c.id !== contactId));
+  }, []);
+
+  const handleImportContacts = useCallback((imported: Array<Omit<Contact, 'id'>>) => {
+    if (imported.length === 0) return;
+    setContacts((prev) => {
+      const existingPhones = new Set(prev.map((c) => c.phone.replace(/[^\d+]/g, '')));
+      const fresh = imported
+        .filter((item) => {
+          const norm = item.phone.replace(/[^\d+]/g, '');
+          if (!norm || existingPhones.has(norm)) return false;
+          existingPhones.add(norm);
+          return true;
+        })
+        .map((item, idx) => ({
+          id: `c-imp-${Date.now()}-${idx}`,
+          ...item,
+        }));
+      return [...fresh, ...prev];
+    });
+  }, []);
 
   // Sync Tailwind .dark class on <html>
   useEffect(() => {
@@ -851,17 +938,69 @@ export default function App() {
               ...prev,
             ]);
           }
+        } else if (act.tool === 'manage_contacts') {
+          const cAction = String(p.action || 'list');
+          const name = String(p.name || '').trim();
+          const phone = String(p.phone || '').trim();
+          if (cAction === 'add' && name && phone) {
+            handleAddContact({
+              name,
+              phone,
+              relation: typeof p.relation === 'string' ? p.relation : undefined,
+              email: typeof p.email === 'string' ? p.email : undefined,
+              favorite: typeof p.favorite === 'boolean' ? p.favorite : undefined,
+            });
+          } else if (cAction === 'update') {
+            const qName = name.toLowerCase();
+            setContacts((prev) =>
+              prev.map((c) =>
+                c.id === p.contactId || (qName && c.name.toLowerCase().includes(qName))
+                  ? {
+                      ...c,
+                      ...(name ? { name } : {}),
+                      ...(phone ? { phone } : {}),
+                      ...(typeof p.relation === 'string' ? { relation: p.relation } : {}),
+                      ...(typeof p.email === 'string' ? { email: p.email } : {}),
+                      ...(typeof p.favorite === 'boolean' ? { favorite: p.favorite } : {}),
+                    }
+                  : c
+              )
+            );
+          } else if (cAction === 'delete') {
+            const qName = name.toLowerCase();
+            setContacts((prev) =>
+              prev.filter(
+                (c) => c.id !== p.contactId && (!qName || !c.name.toLowerCase().includes(qName))
+              )
+            );
+          }
+          setDeviceTarget('phone');
+          updateSettings({ activeWindow: 'phone' }, 'phone');
         } else if (act.tool === 'launch_shortcut_action') {
           const actType = String(p.action || '');
           const target = String(p.target || '').toLowerCase();
           if (actType === 'open_app') {
             if (
-              ['terminal', 'files', 'calendar', 'notes', 'mail', 'media', 'settings', 'browser', 'vision', 'pc_app'].includes(
+              ['terminal', 'files', 'calendar', 'notes', 'mail', 'media', 'settings', 'browser', 'vision', 'phone', 'pc_app'].includes(
                 target
               )
             ) {
               updateSettings({ activeWindow: target as AppId });
             }
+          } else if (actType === 'call_phone' && typeof p.phone === 'string' && p.phone) {
+            handleCallContact(
+              {
+                id: typeof p.contactId === 'string' ? p.contactId : undefined,
+                name: typeof p.contactName === 'string' ? p.contactName : String(p.target || p.phone),
+                phone: p.phone,
+              },
+              true
+            );
+            setDeviceTarget('phone');
+            updateSettings({ activeWindow: 'phone' }, 'phone');
+          } else if (actType === 'send_sms' || actType === 'send_whatsapp') {
+            setDeviceTarget('phone');
+            updateSettings({ activeWindow: 'phone' }, 'phone');
           }
         } else if (act.tool === 'control_app') {
           const appId = String(p.appId || '');
@@ -1071,7 +1210,7 @@ export default function App() {
         }).catch(() => {});
       }
     },
-    [apps, deviceTarget, mediaTracks, pairing, phoneBridge.androidWebhookUrl, updateSettings]
+    [apps, deviceTarget, handleAddContact, handleCallContact, mediaTracks, pairing, phoneBridge.androidWebhookUrl, updateSettings]
   );
 
   const sendCommand = useCallback(
@@ -1128,6 +1267,14 @@ export default function App() {
               id: a.id,
               name: a.name,
               authorized: a.authorized,
+            })),
+            contacts: contacts.map((c) => ({
+              id: c.id,
+              name: c.name,
+              phone: c.phone,
+              relation: c.relation,
+              email: c.email,
+              favorite: c.favorite,
             })),
             appContext: {
               unreadEmails: emails.filter((e) => e.unread).map((e) => ({
@@ -1228,6 +1375,7 @@ export default function App() {
       applyExecutedActions,
       apps,
       attachedScreenFrame,
+      contacts,
       deviceTarget,
       emails,
       events,
@@ -2117,6 +2265,8 @@ export default function App() {
     setEvents(INITIAL_EVENTS);
     setTasks(INITIAL_TASKS);
     setNotes(INITIAL_NOTES);
+    setContacts(INITIAL_CONTACTS);
+    setCallHistory([]);
     setMemoryFacts(INITIAL_MEMORY);
     setRoutines(INITIAL_ROUTINES);
     setBriefing(null);
@@ -2196,6 +2346,10 @@ export default function App() {
                 briefingLoading={briefingLoading}
                 onGenerateBriefing={handleGenerateBriefing}
                 onSpeakBriefing={(text) => void speakText(text)}
+                contacts={contacts}
+                callHistory={callHistory}
+                onCallContact={(target) => handleCallContact(target, false)}
+                onAddContact={handleAddContact}
                 viewportRef={viewportRef}
               />
             )}
@@ -2494,6 +2648,13 @@ export default function App() {
                 onAiAssistEmail={handleAiAssistEmail}
                 onAiSummarizeInbox={handleAiSummarizeInbox}
                 onAiAssistNotes={handleAiAssistNotes}
+                contacts={contacts}
+                callHistory={callHistory}
+                onCallContact={(target) => handleCallContact(target, false)}
+                onAddContact={handleAddContact}
+                onUpdateContact={handleUpdateContact}
+                onDeleteContact={handleDeleteContact}
+                onImportContacts={handleImportContacts}
               />
             )}
 

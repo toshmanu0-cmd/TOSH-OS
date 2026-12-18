@@ -2,8 +2,12 @@ import { useEffect } from 'react';
 import {
   Camera,
   Check,
+  ExternalLink,
+  MapPin,
+  MessageSquare,
   Mic,
   MicOff,
+  Phone,
   RefreshCw,
   Square,
   Volume2,
@@ -11,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { ConversationTurn } from '../types/tosh';
+import { sanitizeActionUrl } from '../utils/assistantHelpers';
 import { CoreState, ProteusEmblem } from './AcousticCore';
 
 interface LiveTalkModalProps {
@@ -221,6 +226,35 @@ export function LiveTalkModal({
                         <span className="truncate">{act.summary}</span>
                       </div>
                     ))}
+                  </div>
+                )}
+                {latestTurn.actionLinks && latestTurn.actionLinks.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                    {latestTurn.actionLinks.map((lnk, idx) => {
+                      const safeHref = sanitizeActionUrl(lnk.url);
+                      if (!safeHref) return null;
+                      const Icon =
+                        lnk.kind === 'call'
+                          ? Phone
+                          : lnk.kind === 'sms' || lnk.kind === 'whatsapp'
+                          ? MessageSquare
+                          : lnk.kind === 'maps'
+                          ? MapPin
+                          : ExternalLink;
+                      const isWeb = safeHref.startsWith('http');
+                      return (
+                        <a
+                          key={`${safeHref}-${idx}`}
+                          href={safeHref}
+                          target={isWeb ? '_blank' : undefined}
+                          rel={isWeb ? 'noreferrer' : undefined}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 transition-colors whitespace-nowrap"
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{lnk.label}</span>
+                        </a>
+                      );
+                    })}
                   </div>
                 )}
               </div>

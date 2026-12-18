@@ -2,6 +2,7 @@ import {
   AppModule,
   AutomationRoutine,
   CalendarEvent,
+  Contact,
   EmailMessage,
   MediaTrack,
   MemoryFact,
@@ -48,7 +49,7 @@ export const INITIAL_SETTINGS: Record<'pc' | 'phone', SystemSettings> = {
     replyStyle: 'concise',
     wakeWordEnabled: false,
     batteryPct: 78,
-    activeWindow: 'calendar',
+    activeWindow: 'phone',
   },
 };
 
@@ -266,6 +267,16 @@ export const INITIAL_APPS: AppModule[] = [
     lastAccessed: null,
   },
   {
+    id: 'phone',
+    name: 'Phone & Contacts',
+    category: 'Communications',
+    description: 'Dial saved contacts by name or number, sync mobile contacts, and launch SMS or WhatsApp.',
+    platforms: ['Phone', 'PC'],
+    authorized: true,
+    scopes: ['Read & Manage Contacts', 'Place Phone Calls', 'Send SMS & WhatsApp'],
+    lastAccessed: null,
+  },
+  {
     id: 'pc_app',
     name: 'Desktop Software Bridge',
     category: 'Automation',
@@ -274,6 +285,32 @@ export const INITIAL_APPS: AppModule[] = [
     authorized: true,
     scopes: ['List Open Software', 'Launch & Focus Apps', 'Modify App Content'],
     lastAccessed: null,
+  },
+];
+
+export const INITIAL_CONTACTS: Contact[] = [
+  {
+    id: 'c-1',
+    name: 'Alex Mercer',
+    phone: '+1 555 0148',
+    relation: 'Work · Hardware Lead',
+    email: 'alex@titanprecision.io',
+    favorite: true,
+  },
+  {
+    id: 'c-2',
+    name: 'Maya Lin',
+    phone: '+1 555 0192',
+    relation: 'Design Studio',
+    email: 'maya@studioframe.co',
+    favorite: true,
+  },
+  {
+    id: 'c-3',
+    name: 'Mom',
+    phone: '+44 7700 900123',
+    relation: 'Family',
+    favorite: true,
   },
 ];
 

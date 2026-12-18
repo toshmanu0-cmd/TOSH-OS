@@ -14,6 +14,7 @@ export type AppId =
   | 'media'
   | 'mail'
   | 'notes'
+  | 'phone'
   | 'pc_app';
 
 export interface SystemSettings {
@@ -204,4 +205,24 @@ export interface RunningPcApp {
   processName: string;
   title: string;
 }
+
+export interface Contact {
+  id: string;
+  name: string;
+  phone: string;
+  relation?: string;
+  email?: string;
+  favorite?: boolean;
+  lastCalled?: string;
+}
+
+export interface CallLogEntry {
+  id: string;
+  contactId?: string;
+  name: string;
+  phone: string;
+  timestamp: string;
+  targetDevice: DeviceTarget;
+}
+
 

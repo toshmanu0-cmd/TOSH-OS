@@ -1321,6 +1321,45 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'manage_contacts',
+    description:
+      'Add, update, delete, or list phone contacts with name, phone number, relation/nickname, email, or favorite status.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: "add", "update", "delete", "list".',
+        },
+        contactId: {
+          type: Type.STRING,
+          description: 'Optional existing contact id to update or delete.',
+        },
+        name: {
+          type: Type.STRING,
+          description: 'Contact display name or nickname (e.g., "Alex Mercer", "Mom", "Dr. Patel").',
+        },
+        phone: {
+          type: Type.STRING,
+          description: 'Phone number including country/area code (e.g., "+1 555 0148").',
+        },
+        relation: {
+          type: Type.STRING,
+          description: 'Optional role or relation label (e.g., "Family", "Work", "Doctor").',
+        },
+        email: {
+          type: Type.STRING,
+          description: 'Optional email address.',
+        },
+        favorite: {
+          type: Type.BOOLEAN,
+          description: 'Whether to mark the contact as a favorite speed-dial.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'request_app_authorization',
     description:
       'Call this if the user wants to perform an operation on an app that is currently NOT authorized (authorized: false).',
@@ -1329,7 +1368,7 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
       properties: {
         appId: {
           type: Type.STRING,
-          description: 'The unauthorized appId required ("mail", "settings", "files", "vision", "terminal", "browser", "calendar", "media", "notes").',
+          description: 'The unauthorized appId required ("mail", "settings", "files", "vision", "terminal", "browser", "calendar", "media", "notes", "phone").',
         },
         reason: {
           type: Type.STRING,
@@ -1364,6 +1403,14 @@ interface CommandRequestBody {
     pcPath?: string;
   }>;
   apps?: AppPayloadItem[];
+  contacts?: Array<{
+    id: string;
+    name: string;
+    phone: string;
+    relation?: string;
+    email?: string;
+    favorite?: boolean;
+  }>;
   appContext?: Record<string, unknown>;
   userMemory?: Array<{ key: string; value: string; category: string }>;
   replyStyle?: 'concise' | 'detailed';
@@ -1420,6 +1467,7 @@ async function startServer() {
         : [];
 
       const userMemory = Array.isArray(body.userMemory) ? body.userMemory.slice(0, 30) : [];
+      const contacts = Array.isArray(body.contacts) ? body.contacts.slice(0, 120) : [];
       const replyStyle = body.replyStyle === 'detailed' ? 'detailed' : 'concise';
 
       const systemInstruction = [
@@ -1428,19 +1476,21 @@ async function startServer() {
         `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
         `User Personal Memory (use automatically for names, home city weather, phone numbers, preferences): ${JSON.stringify(userMemory)}`,
+        `Phone Contacts Directory (${contacts.length} contacts): ${JSON.stringify(contacts)}`,
         `App Authorization Matrix: ${JSON.stringify(apps.map((a) => ({ id: a.id, name: a.name, authorized: a.authorized })))}`,
         filesAuthorized
           ? `Permitted Files (${visibleFiles.length} items, including mounted local & synced PC files): ${JSON.stringify(visibleFiles)}`
           : 'Files access is currently RESTRICTED (authorized: false). Call request_app_authorization("files", ...) if the user asks to inspect/modify files.',
         `Live App Context (emails, events, tasks, notes, timers, media, saved routines): ${JSON.stringify(body.appContext || {})}`,
         'RULES:',
-        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/create/edit/delete files from device storage or check storage space (`organize_files`), control or edit content inside apps (`mail`, `calendar`, `notes`, `media`, `terminal`) OR real PC desktop software (`control_app` with `appId: "pc_app"`, commands `list_running_apps`, `open_software`, `close_software`, `modify_app_content`), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
+        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/create/edit/delete files from device storage or check storage space (`organize_files`), control or edit content inside apps (`mail`, `calendar`, `notes`, `media`, `terminal`) OR real PC desktop software (`control_app` with `appId: "pc_app"`, commands `list_running_apps`, `open_software`, `close_software`, `modify_app_content`), manage phone contacts (`manage_contacts`), place phone calls / SMS / WhatsApp to contacts by name or number (`launch_shortcut_action`), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch Maps/URLs/apps, ALWAYS call the corresponding function tools.',
         '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` and clearly tell the user you paused pending their authorization.',
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
         '4. When the user asks to read, edit, or delete a file in storage, match the exact `id`, `name`, and `pcPath` from `Permitted Files` and call `organize_files` with `action: "read_file" | "update_file" | "delete"`.',
         '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
         '6. When asked to access or modify content inside an external desktop application (e.g. Notepad, VS Code, Word, browser doc), call `control_app` with `appId: "pc_app"` (`open_software` / `list_running_apps` / `modify_app_content`) and/or update backing files via `organize_files` (`update_file`).',
-        `7. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
+        '7. When the user asks to call, text, or WhatsApp someone on a phone, match their name or relation against `Phone Contacts Directory` (or `User Personal Memory`) and call `launch_shortcut_action` with `call_phone`, `send_sms`, or `send_whatsapp`.',
+        `8. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
       ].join('\n');
 
       const executedActions: Array<{
@@ -1584,7 +1634,11 @@ async function startServer() {
           else if (callName === 'manage_timer_alarm') requiredAppId = 'notes';
           else if (callName === 'get_weather') requiredAppId = 'browser';
           else if (callName === 'calculate_or_convert') requiredAppId = 'settings';
-          else if (callName === 'launch_shortcut_action') requiredAppId = 'browser';
+          else if (callName === 'launch_shortcut_action') {
+            const actType = String(args.action || '');
+            requiredAppId = ['call_phone', 'send_sms', 'send_whatsapp'].includes(actType) ? 'phone' : 'browser';
+          }
+          else if (callName === 'manage_contacts') requiredAppId = 'phone';
           else if (callName === 'manage_memory') requiredAppId = 'settings';
           else if (callName === 'manage_routines') requiredAppId = 'settings';
           else if (callName === 'control_app') requiredAppId = String(args.appId || 'terminal');
@@ -1655,6 +1709,43 @@ async function startServer() {
             let linkKind: 'maps' | 'call' | 'sms' | 'whatsapp' | 'web' | 'mail' = 'web';
             let label = `Open ${target}`;
 
+            const resolveContactTarget = (rawTarget: string) => {
+              const q = rawTarget.trim().toLowerCase();
+              const directDigits = rawTarget.replace(/[^\d+]/g, '');
+              if (directDigits.length >= 3 && /^[\d+\s().-]+$/.test(rawTarget.trim())) {
+                const byPhone = contacts.find((c) => c.phone.replace(/[^\d+]/g, '') === directDigits);
+                return {
+                  name: byPhone?.name || rawTarget.trim(),
+                  phone: byPhone?.phone || rawTarget.trim(),
+                  digits: directDigits,
+                  contactId: byPhone?.id,
+                };
+              }
+              const byContact =
+                contacts.find((c) => c.name.toLowerCase() === q || (c.relation && c.relation.toLowerCase() === q)) ||
+                contacts.find((c) => c.name.toLowerCase().includes(q) || (c.relation && c.relation.toLowerCase().includes(q)));
+              if (byContact) {
+                return {
+                  name: byContact.name,
+                  phone: byContact.phone,
+                  digits: byContact.phone.replace(/[^\d+]/g, ''),
+                  contactId: byContact.id,
+                };
+              }
+              const byMemory = userMemory.find(
+                (m) => m.key.toLowerCase().includes(q) || (m.category === 'contact' && m.value.toLowerCase().includes(q))
+              );
+              if (byMemory) {
+                const memDigits = byMemory.value.replace(/[^\d+]/g, '');
+                if (memDigits.length >= 3) {
+                  return { name: byMemory.key, phone: byMemory.value, digits: memDigits };
+                }
+              }
+              return { name: rawTarget.trim(), phone: '', digits: directDigits };
+            };
+
+            let resolvedContact: { name: string; phone: string; digits: string; contactId?: string } | null = null;
+
             if (actType === 'open_url') {
               const candidate = /^https?:\/\//i.test(target) ? target : `https://${target}`;
               generatedUrl = sanitizeSafeUrl(candidate);
@@ -1669,45 +1760,101 @@ async function startServer() {
               linkKind = 'maps';
               label = `Map: ${target}`;
             } else if (actType === 'call_phone') {
-              const digits = target.replace(/[^\d+]/g, '');
-              if (digits) generatedUrl = sanitizeSafeUrl(`tel:${digits}`);
+              resolvedContact = resolveContactTarget(target);
+              if (resolvedContact.digits) {
+                generatedUrl = sanitizeSafeUrl(`tel:${resolvedContact.digits}`);
+              } else {
+                webSummaries.push(`No phone number saved for "${target}". Ask the user for their number or save them in Contacts.`);
+              }
               linkKind = 'call';
-              label = `Call ${target}`;
+              label = resolvedContact.phone
+                ? `Call ${resolvedContact.name} (${resolvedContact.phone})`
+                : `Call ${target}`;
             } else if (actType === 'send_sms') {
-              const digits = target.replace(/[^\d+]/g, '');
-              if (digits) {
+              resolvedContact = resolveContactTarget(target);
+              if (resolvedContact.digits) {
                 generatedUrl = sanitizeSafeUrl(
-                  `sms:${digits}${message ? `?body=${encodeURIComponent(message)}` : ''}`
+                  `sms:${resolvedContact.digits}${message ? `?body=${encodeURIComponent(message)}` : ''}`
                 );
+              } else {
+                webSummaries.push(`No phone number saved for "${target}".`);
               }
               linkKind = 'sms';
-              label = `Text ${target}`;
+              label = `Text ${resolvedContact.name || target}`;
             } else if (actType === 'send_whatsapp') {
-              const digits = target.replace(/[^\d]/g, '');
-              if (digits) {
+              resolvedContact = resolveContactTarget(target);
+              const waDigits = resolvedContact.digits.replace(/[^\d]/g, '');
+              if (waDigits) {
                 generatedUrl = sanitizeSafeUrl(
-                  `https://wa.me/${digits}${message ? `?text=${encodeURIComponent(message)}` : ''}`
+                  `https://wa.me/${waDigits}${message ? `?text=${encodeURIComponent(message)}` : ''}`
                 );
+              } else {
+                webSummaries.push(`No phone number saved for "${target}".`);
               }
               linkKind = 'whatsapp';
-              label = `WhatsApp ${target}`;
+              label = `WhatsApp ${resolvedContact.name || target}`;
             }
 
             if (generatedUrl) {
               actionLinks.push({ label, url: generatedUrl, kind: linkKind });
             }
 
+            const isCommsAction = ['call_phone', 'send_sms', 'send_whatsapp'].includes(actType);
             executedActions.push({
               id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               tool: callName,
-              appId: 'browser',
-              summary: generatedUrl ? label : `Launch ${target}`,
+              appId: isCommsAction ? 'phone' : 'browser',
+              summary: generatedUrl ? label : isCommsAction ? `Lookup contact "${target}"` : `Launch ${target}`,
               payload: {
                 action: actType,
                 target,
+                ...(resolvedContact ? {
+                  contactId: resolvedContact.contactId,
+                  contactName: resolvedContact.name,
+                  phone: resolvedContact.phone || resolvedContact.digits,
+                } : {}),
                 message,
                 url: generatedUrl || undefined,
-                targetDevice: deviceTarget,
+                targetDevice: isCommsAction ? 'phone' : deviceTarget,
+              },
+              timestamp: now,
+            });
+            continue;
+          }
+
+          if (callName === 'manage_contacts') {
+            const cAction = String(args.action || 'list');
+            const cName = String(args.name || '').trim();
+            const cPhone = String(args.phone || '').trim();
+            let summary = 'Listed contacts';
+            if (cAction === 'add') {
+              summary = `Added contact ${cName} (${cPhone})`;
+            } else if (cAction === 'update') {
+              summary = `Updated contact ${cName}`;
+            } else if (cAction === 'delete') {
+              summary = `Removed contact ${cName || String(args.contactId || '')}`;
+            } else {
+              summary = `Checked ${contacts.length} contact(s)`;
+              if (contacts.length > 0) {
+                webSummaries.push(
+                  `Saved contacts: ${contacts.map((c) => `${c.name} (${c.phone})`).join(', ')}`
+                );
+              }
+            }
+            executedActions.push({
+              id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              tool: callName,
+              appId: 'phone',
+              summary,
+              payload: {
+                action: cAction,
+                contactId: args.contactId,
+                name: cName,
+                phone: cPhone,
+                relation: args.relation,
+                email: args.email,
+                favorite: args.favorite,
+                targetDevice: 'phone',
               },
               timestamp: now,
             });

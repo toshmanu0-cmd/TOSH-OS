@@ -7,9 +7,11 @@ import {
   Folder,
   Lock,
   Mail,
+  MessageSquare,
   Moon,
   Music,
   Pause,
+  Phone,
   Play,
   Plus,
   SkipForward,
@@ -32,6 +34,8 @@ import {
   AppModule,
   AutomationRoutine,
   CalendarEvent,
+  CallLogEntry,
+  Contact,
   DailyBriefingData,
   DeviceTarget,
   EmailMessage,
@@ -43,7 +47,7 @@ import {
   TimerAlarmItem,
   VirtualFile,
 } from '../types/tosh';
-import { formatCountdown } from '../utils/assistantHelpers';
+import { formatCountdown, sanitizeActionUrl } from '../utils/assistantHelpers';
 import { BridgeStatusInfo } from './DeviceBridgeCard';
 
 interface OverviewWorkspaceProps {
@@ -79,10 +83,15 @@ interface OverviewWorkspaceProps {
   briefingLoading: boolean;
   onGenerateBriefing: () => Promise<void>;
   onSpeakBriefing: (text: string) => void;
+  contacts?: Contact[];
+  callHistory?: CallLogEntry[];
+  onCallContact?: (target: { id?: string; name: string; phone: string }) => void;
+  onAddContact?: (contact: Omit<Contact, 'id'>) => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 }
 
 const DOCK_APPS: Array<{ id: AppId; label: string; icon: typeof Terminal }> = [
+  { id: 'phone', label: 'Phone', icon: Phone },
   { id: 'terminal', label: 'Terminal', icon: Terminal },
   { id: 'files', label: 'Files', icon: Folder },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
@@ -124,6 +133,10 @@ export function OverviewWorkspace({
   briefingLoading,
   onGenerateBriefing,
   onSpeakBriefing,
+  contacts = [],
+  callHistory = [],
+  onCallContact,
+  onAddContact,
   viewportRef,
 }: OverviewWorkspaceProps) {
   const [wallpaperBroken, setWallpaperBroken] = useState(false);
@@ -133,6 +146,10 @@ export function OverviewWorkspace({
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [showRoutineForm, setShowRoutineForm] = useState(false);
   const [routineGoal, setRoutineGoal] = useState('');
+  const [phoneQuery, setPhoneQuery] = useState('');
+  const [showQuickContactForm, setShowQuickContactForm] = useState(false);
+  const [quickName, setQuickName] = useState('');
+  const [quickPhone, setQuickPhone] = useState('');
   const [buildingRoutine, setBuildingRoutine] = useState(false);
   const termScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -598,12 +615,164 @@ export function OverviewWorkspace({
                     </div>
                   )}
 
+                  {activeWin === 'phone' && (() => {
+                    const q = phoneQuery.trim().toLowerCase();
+                    const filteredContacts = contacts.filter(
+                      (c) =>
+                        !q ||
+                        c.name.toLowerCase().includes(q) ||
+                        c.phone.toLowerCase().includes(q) ||
+                        (c.relation && c.relation.toLowerCase().includes(q))
+                    );
+                    const dialDigits = phoneQuery.replace(/[^\d+]/g, '');
+                    const directTel = dialDigits.length >= 3 ? sanitizeActionUrl(`tel:${dialDigits}`) : null;
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between border-b border-white/10 pb-2 text-xs text-slate-300">
+                          <span className="font-medium text-white">Phone &amp; Contacts</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                              {contacts.length} contacts
+                            </span>
+                            {onAddContact && (
+                              <button
+                                type="button"
+                                onClick={() => setShowQuickContactForm((p) => !p)}
+                                className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/10 cursor-pointer"
+                              >
+                                <Plus className="h-3 w-3" />
+                                <span>Add</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {showQuickContactForm && onAddContact && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (!quickName.trim() || !quickPhone.trim()) return;
+                              onAddContact({ name: quickName.trim(), phone: quickPhone.trim(), favorite: true });
+                              setQuickName('');
+                              setQuickPhone('');
+                              setShowQuickContactForm(false);
+                            }}
+                            className="flex flex-wrap gap-1.5 rounded-md border border-white/15 bg-white/[0.04] p-2"
+                          >
+                            <input
+                              type="text"
+                              value={quickName}
+                              onChange={(e) => setQuickName(e.target.value)}
+                              placeholder="Name"
+                              className="h-8 flex-1 min-w-[100px] rounded border border-white/15 bg-black/50 px-2 text-xs text-white placeholder:text-slate-400 focus:outline-none"
+                            />
+                            <input
+                              type="tel"
+                              value={quickPhone}
+                              onChange={(e) => setQuickPhone(e.target.value)}
+                              placeholder="Phone number"
+                              className="h-8 flex-1 min-w-[110px] rounded border border-white/15 bg-black/50 px-2 font-mono text-xs text-white placeholder:text-slate-400 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="h-8 rounded bg-amber-500 px-3 text-xs font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </form>
+                        )}
+
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={phoneQuery}
+                            onChange={(e) => setPhoneQuery(e.target.value)}
+                            placeholder="Search contact or enter number to dial..."
+                            className="h-8 flex-1 rounded-md border border-white/15 bg-black/40 px-2.5 text-xs text-white placeholder:text-slate-400 focus:border-amber-400 focus:outline-none"
+                          />
+                          {directTel && (
+                            <a
+                              href={directTel}
+                              onClick={() =>
+                                onCallContact?.({ name: phoneQuery.trim(), phone: dialDigits })
+                              }
+                              className="inline-flex h-8 items-center gap-1 rounded-md bg-emerald-500 px-3 text-xs font-semibold text-slate-950 hover:bg-emerald-400 whitespace-nowrap"
+                            >
+                              <Phone className="h-3.5 w-3.5" />
+                              <span>Dial</span>
+                            </a>
+                          )}
+                        </div>
+
+                        <div className="divide-y divide-white/10 max-h-[120px] overflow-y-auto">
+                          {filteredContacts.length === 0 ? (
+                            <p className="py-4 text-center text-xs text-slate-400">
+                              No matching contacts. Add one above or enter digits to dial.
+                            </p>
+                          ) : (
+                            filteredContacts.slice(0, 8).map((c) => {
+                              const digits = c.phone.replace(/[^\d+]/g, '');
+                              const telHref = sanitizeActionUrl(`tel:${digits}`) || '#';
+                              const smsHref = sanitizeActionUrl(`sms:${digits}`) || '#';
+                              return (
+                                <div key={c.id} className="flex items-center justify-between gap-2 py-1.5 text-xs">
+                                  <div className="min-w-0">
+                                    <p className="font-medium text-white truncate">
+                                      {c.name}
+                                      {c.relation ? (
+                                        <span className="ml-1.5 text-[11px] font-normal text-slate-400">
+                                          · {c.relation}
+                                        </span>
+                                      ) : null}
+                                    </p>
+                                    <p className="font-mono text-[11px] text-slate-300 tabular-nums">
+                                      {c.phone}
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <a
+                                      href={telHref}
+                                      onClick={() =>
+                                        onCallContact?.({ id: c.id, name: c.name, phone: c.phone })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/35 whitespace-nowrap"
+                                    >
+                                      <Phone className="h-3 w-3" />
+                                      <span>Call</span>
+                                    </a>
+                                    <a
+                                      href={smsHref}
+                                      aria-label={`Text ${c.name}`}
+                                      className="inline-flex items-center rounded-md border border-white/15 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/10"
+                                    >
+                                      <MessageSquare className="h-3 w-3" />
+                                    </a>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {callHistory.length > 0 && (
+                          <div className="flex items-center justify-between border-t border-white/10 pt-1.5 text-[11px] text-slate-400">
+                            <span className="truncate">
+                              Last call: <span className="text-slate-200">{callHistory[0].name}</span>
+                            </span>
+                            <span className="font-mono tabular-nums shrink-0">{callHistory[0].timestamp}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {activeWin !== 'terminal' &&
                     activeWin !== 'files' &&
                     activeWin !== 'calendar' &&
                     activeWin !== 'notes' &&
                     activeWin !== 'mail' &&
-                    activeWin !== 'media' && (
+                    activeWin !== 'media' &&
+                    activeWin !== 'phone' && (
                       <div className="py-6 text-center text-xs text-slate-300">
                         Active module: <span className="font-medium text-white capitalize">{activeWin}</span>
                       </div>
