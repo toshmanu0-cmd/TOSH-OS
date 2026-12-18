@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Brain, Plus, RotateCcw, Trash2, Volume2 } from 'lucide-react';
-import { DeviceTarget, MemoryFact, PowerMode, SystemSettings } from '../types/tosh';
+import { DeviceTarget, MemoryFact, PowerMode, SynchronizedDeviceTelemetry, SystemSettings } from '../types/tosh';
 import {
   BridgePairingState,
   BridgeStatusInfo,
@@ -25,6 +25,7 @@ interface SystemSettingsPanelProps {
   memoryFacts: MemoryFact[];
   onAddMemory: (key: string, value: string, category: MemoryFact['category']) => void;
   onRemoveMemory: (id: string) => void;
+  telemetry?: SynchronizedDeviceTelemetry;
 }
 
 const VOICES: SystemSettings['voiceName'][] = ['Charon', 'Fenrir', 'Kore', 'Puck', 'Zephyr'];
@@ -47,6 +48,7 @@ export function SystemSettingsPanel({
   memoryFacts,
   onAddMemory,
   onRemoveMemory,
+  telemetry,
 }: SystemSettingsPanelProps) {
   const [testingVoice, setTestingVoice] = useState(false);
   const [memKey, setMemKey] = useState('');
@@ -115,7 +117,8 @@ export function SystemSettingsPanel({
                 Display Brightness
               </label>
               <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {settings.brightness}%
+                {telemetry?.brightnessSource === 'pc-bridge' ? 'PC Hardware · ' : ''}
+                {telemetry?.brightnessPct ?? settings.brightness}%
               </span>
             </div>
             <input
@@ -123,7 +126,7 @@ export function SystemSettingsPanel({
               type="range"
               min={15}
               max={100}
-              value={settings.brightness}
+              value={telemetry?.brightnessPct ?? settings.brightness}
               onChange={(e) => onUpdateSettings({ brightness: Number(e.target.value) })}
               className="w-full accent-amber-500 cursor-pointer"
             />
@@ -195,7 +198,8 @@ export function SystemSettingsPanel({
                 Master Volume
               </label>
               <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {settings.volume}%
+                {telemetry?.volumeSource === 'pc-bridge' ? 'PC Hardware · ' : ''}
+                {telemetry?.volumeMuted ? 'Muted' : `${telemetry?.volumePct ?? settings.volume}%`}
               </span>
             </div>
             <input
@@ -203,8 +207,13 @@ export function SystemSettingsPanel({
               type="range"
               min={0}
               max={100}
-              value={settings.volume}
-              onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) })}
+              value={telemetry?.volumePct ?? settings.volume}
+              onChange={(e) =>
+                onUpdateSettings({
+                  volume: Number(e.target.value),
+                  ...(Number(e.target.value) > 0 && settings.voiceMuted ? { voiceMuted: false } : {}),
+                })
+              }
               className="w-full accent-amber-500 cursor-pointer"
             />
           </div>
@@ -267,15 +276,21 @@ export function SystemSettingsPanel({
             Connectivity & Power
           </h2>
 
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-slate-900 dark:text-white">Wi-Fi</p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Workstation_5GHz</p>
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-slate-900 dark:text-white">Wi-Fi &amp; Network</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {!settings.wifi
+                  ? 'Radio disabled'
+                  : telemetry
+                  ? `${telemetry.wifiSsid}${telemetry.wifiSignalPct !== null ? ` · ${telemetry.wifiSignalPct}%` : ''}${telemetry.downlinkMbps !== null ? ` · ${telemetry.downlinkMbps} Mbps` : ''}`
+                  : 'Connected'}
+              </p>
             </div>
             <button
               type="button"
               onClick={() => onUpdateSettings({ wifi: !settings.wifi })}
-              className={`min-h-[36px] rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer ${
+              className={`min-h-[36px] rounded-md px-3.5 py-1.5 text-xs font-medium cursor-pointer shrink-0 ${
                 settings.wifi
                   ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
                   : 'bg-slate-100 text-slate-700 dark:bg-white/[0.06] dark:text-slate-300'
@@ -288,7 +303,10 @@ export function SystemSettingsPanel({
           <div className="flex items-center justify-between border-t border-slate-200 pt-4 dark:border-white/10">
             <div>
               <p className="text-sm font-medium text-slate-900 dark:text-white">Bluetooth</p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Studio Monitors · Keyboard</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {(telemetry?.bluetoothEnabled ?? settings.bluetooth) ? 'Radio Active' : 'Radio Off'}
+                {telemetry ? ` · Battery ${telemetry.batteryPct ?? settings.batteryPct}% (${telemetry.batteryLifeLabel})` : ''}
+              </p>
             </div>
             <button
               type="button"
@@ -302,6 +320,15 @@ export function SystemSettingsPanel({
               {settings.bluetooth ? 'On' : 'Off'}
             </button>
           </div>
+
+          {telemetry && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600 dark:border-white/10 dark:text-slate-400">
+              <span>Synchronized Clock</span>
+              <span className="font-mono text-slate-900 dark:text-white tabular-nums">
+                {telemetry.timeString} · {telemetry.utcOffsetLabel}
+              </span>
+            </div>
+          )}
 
           {deviceTarget === 'pc' && bridgeStatus?.recentExecutions && bridgeStatus.recentExecutions[0] && (
             <div

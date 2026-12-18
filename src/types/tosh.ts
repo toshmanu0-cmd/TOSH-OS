@@ -225,4 +225,70 @@ export interface CallLogEntry {
   targetDevice: DeviceTarget;
 }
 
+export interface HostTelemetry {
+  batteryPct?: number | null;
+  charging?: boolean | null;
+  estimatedMinutes?: number | null;
+  powerSource?: 'AC' | 'Battery' | 'Unknown';
+  brightnessPct?: number | null;
+  volumePct?: number | null;
+  volumeMuted?: boolean | null;
+  wifiConnected?: boolean;
+  wifiSsid?: string;
+  wifiSignalPct?: number | null;
+  wifiStandard?: string;
+  ethernetConnected?: boolean;
+  bluetoothEnabled?: boolean | null;
+  ipv4Addresses?: Array<{ iface: string; address: string }>;
+  hostTimeIso?: string;
+  hostTimezone?: string;
+  uptimeSeconds?: number;
+  collectedAt?: string;
+}
 
+export interface SynchronizedDeviceTelemetry {
+  // Active inspected device battery
+  batteryPct: number | null;
+  batterySupported: boolean;
+  charging: boolean | null;
+  batteryLifeLabel: string;
+  batterySource: 'pc-bridge' | 'browser' | 'profile';
+  // Display & Audio synchronization
+  brightnessPct: number;
+  brightnessSource: 'pc-bridge' | 'profile';
+  volumePct: number;
+  volumeMuted: boolean;
+  volumeSource: 'pc-bridge' | 'profile';
+  // Browser-specific battery
+  browserBatteryPct: number | null;
+  browserCharging: boolean | null;
+  browserBatterySupported: boolean;
+  browserBatteryLifeLabel: string;
+  // Connections
+  online: boolean;
+  wifiEnabled: boolean;
+  wifiConnected: boolean;
+  wifiSsid: string;
+  wifiSignalPct: number | null;
+  networkType: string;
+  effectiveType: string;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  saveData: boolean;
+  ethernetConnected: boolean;
+  bluetoothEnabled: boolean;
+  bridgeConnected: boolean;
+  bridgeHost: string;
+  bridgePlatform: string;
+  ipv4Summary: string;
+  serverReachable: boolean;
+  serverLatencyMs: number | null;
+  // Synchronized time
+  timeString: string;
+  shortTimeString: string;
+  dateString: string;
+  timezone: string;
+  utcOffsetLabel: string;
+  hostTimeDeltaLabel: string;
+  timestampIso: string;
+}

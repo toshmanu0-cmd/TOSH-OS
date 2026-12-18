@@ -2,9 +2,14 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AlarmClock,
   BatteryCharging,
+  BatteryFull,
+  BatteryLow,
+  BatteryMedium,
   Bluetooth,
   Calendar,
+  Clock,
   Folder,
+  Globe,
   Lock,
   Mail,
   MessageSquare,
@@ -22,7 +27,9 @@ import {
   Trash2,
   Unlock,
   Volume2,
+  VolumeX,
   Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -42,6 +49,7 @@ import {
   ExecutedAction,
   MediaTrack,
   NoteItem,
+  SynchronizedDeviceTelemetry,
   SystemSettings,
   TaskItem,
   TimerAlarmItem,
@@ -87,6 +95,7 @@ interface OverviewWorkspaceProps {
   callHistory?: CallLogEntry[];
   onCallContact?: (target: { id?: string; name: string; phone: string }) => void;
   onAddContact?: (contact: Omit<Contact, 'id'>) => void;
+  telemetry: SynchronizedDeviceTelemetry;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -137,6 +146,7 @@ export function OverviewWorkspace({
   callHistory = [],
   onCallContact,
   onAddContact,
+  telemetry,
   viewportRef,
 }: OverviewWorkspaceProps) {
   const [wallpaperBroken, setWallpaperBroken] = useState(false);
@@ -157,7 +167,7 @@ export function OverviewWorkspace({
   const mailAuthorized = apps.find((a) => a.id === 'mail')?.authorized ?? false;
   const activeWin = settings.activeWindow;
 
-  const brightnessCss = Math.max(0.2, settings.brightness / 100);
+  const brightnessCss = Math.max(0.25, telemetry.brightnessPct / 100);
 
   useEffect(() => {
     if (termScrollRef.current) {
@@ -290,17 +300,41 @@ export function OverviewWorkspace({
             />
           )}
 
-          {/* Device OS Status Bar (interactive quick toggles) */}
-          <div className="relative z-10 flex items-center justify-between border-b border-white/10 bg-black/45 px-4 py-2 text-xs text-slate-200 backdrop-blur-md">
-            <div className="flex items-center gap-3">
-              <span className="font-medium text-white">
-                {deviceTarget === 'pc' ? 'Workstation OS' : 'TOSH Mobile'}
+          {/* Device OS Status Bar (synchronized clock, connections, and battery) */}
+          <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-black/45 px-4 py-2 text-xs text-slate-200 backdrop-blur-md">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="font-mono font-semibold text-white tabular-nums">
+                {telemetry.timeString}
               </span>
               <span className="text-slate-400" aria-hidden="true">·</span>
-              <span className="capitalize text-slate-300">{settings.powerMode}</span>
+              <span className="font-medium text-white truncate">
+                {deviceTarget === 'pc' ? 'Workstation OS' : 'TOSH Mobile'}
+              </span>
+              <span className="text-slate-400 hidden sm:inline" aria-hidden="true">·</span>
+              <span className="capitalize text-slate-300 hidden sm:inline">{settings.powerMode}</span>
             </div>
 
             <div className="flex items-center gap-2 font-mono tabular-nums">
+              <span
+                title={`Display brightness (${telemetry.brightnessSource === 'pc-bridge' ? 'PC Hardware' : 'Profile'})`}
+                className="hidden sm:inline-flex items-center gap-1 px-1 text-slate-300"
+              >
+                <Sun className="h-3.5 w-3.5 text-amber-300" />
+                <span className="text-[11px]">{telemetry.brightnessPct}%</span>
+              </span>
+
+              <span
+                title={`Master volume (${telemetry.volumeSource === 'pc-bridge' ? 'PC Hardware' : 'Profile'})`}
+                className="hidden sm:inline-flex items-center gap-1 px-1 text-slate-300"
+              >
+                {telemetry.volumeMuted ? (
+                  <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-sky-300" />
+                )}
+                <span className="text-[11px]">{telemetry.volumeMuted ? 'Muted' : `${telemetry.volumePct}%`}</span>
+              </span>
+
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ doNotDisturb: !settings.doNotDisturb })}
@@ -319,33 +353,66 @@ export function OverviewWorkspace({
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ wifi: !settings.wifi })}
-                title={settings.wifi ? 'Turn Wi-Fi Off' : 'Turn Wi-Fi On'}
+                title={
+                  telemetry.wifiConnected
+                    ? `Wi-Fi: ${telemetry.wifiSsid}${telemetry.wifiSignalPct !== null ? ` (${telemetry.wifiSignalPct}%)` : ''}`
+                    : settings.wifi
+                    ? 'Wi-Fi enabled (Offline)'
+                    : 'Turn Wi-Fi On'
+                }
                 aria-label={settings.wifi ? 'Turn Wi-Fi Off' : 'Turn Wi-Fi On'}
                 className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
-                  settings.wifi
+                  settings.wifi && telemetry.online
                     ? 'bg-emerald-500/15 text-white hover:bg-emerald-500/25'
-                    : 'bg-red-500/20 text-slate-400 hover:text-white'
+                    : 'bg-red-500/20 text-slate-300 hover:text-white'
                 }`}
               >
-                <Wifi className="h-3.5 w-3.5" />
-                <span className="text-[10px]">{settings.wifi ? 'Wi-Fi' : 'Off'}</span>
+                {settings.wifi && telemetry.online ? (
+                  <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <WifiOff className="h-3.5 w-3.5 text-red-400" />
+                )}
+                <span className="text-[10px]">
+                  {!settings.wifi
+                    ? 'Off'
+                    : !telemetry.online
+                    ? 'Offline'
+                    : telemetry.wifiSignalPct !== null
+                    ? `${telemetry.wifiSignalPct}%`
+                    : telemetry.effectiveType
+                    ? telemetry.effectiveType.toUpperCase()
+                    : 'Wi-Fi'}
+                </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => onUpdateSettings({ bluetooth: !settings.bluetooth })}
-                title={settings.bluetooth ? 'Turn Bluetooth Off' : 'Turn Bluetooth On'}
-                aria-label={settings.bluetooth ? 'Turn Bluetooth Off' : 'Turn Bluetooth On'}
+                title={telemetry.bluetoothEnabled ? 'Turn Bluetooth Off' : 'Turn Bluetooth On'}
+                aria-label={telemetry.bluetoothEnabled ? 'Turn Bluetooth Off' : 'Turn Bluetooth On'}
                 className={`inline-flex items-center rounded p-1 transition-colors cursor-pointer ${
-                  settings.bluetooth ? 'text-white hover:bg-white/10' : 'text-slate-500 hover:bg-white/10'
+                  telemetry.bluetoothEnabled ? 'text-sky-300 hover:bg-white/10' : 'text-slate-500 hover:bg-white/10'
                 }`}
               >
                 <Bluetooth className="h-3.5 w-3.5" />
               </button>
 
-              <span className="inline-flex items-center gap-1 pl-1">
-                <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
-                <span>{settings.batteryPct}%</span>
+              <span
+                title={telemetry.batteryLifeLabel}
+                className="inline-flex items-center gap-1 pl-1"
+              >
+                {telemetry.charging ? (
+                  <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (telemetry.batteryPct ?? settings.batteryPct) <= 20 ? (
+                  <BatteryLow className="h-3.5 w-3.5 text-red-400" />
+                ) : (telemetry.batteryPct ?? settings.batteryPct) <= 65 ? (
+                  <BatteryMedium className="h-3.5 w-3.5 text-amber-300" />
+                ) : (
+                  <BatteryFull className="h-3.5 w-3.5 text-emerald-400" />
+                )}
+                <span>
+                  {telemetry.batteryPct !== null ? `${telemetry.batteryPct}%` : `${settings.batteryPct}%`}
+                </span>
               </span>
             </div>
           </div>
@@ -391,7 +458,8 @@ export function OverviewWorkspace({
                     <div className="min-w-0">
                       <p className="text-xs font-medium text-white truncate">toshmanu0@gmail.com</p>
                       <p className="text-[11px] text-slate-300 tabular-nums">
-                        Brightness {settings.brightness}% · Volume {settings.volume}%
+                        Brightness {telemetry.brightnessPct}% · Volume{' '}
+                        {telemetry.volumeMuted ? 'Muted' : `${telemetry.volumePct}%`}
                       </p>
                     </div>
                   </div>
@@ -816,14 +884,15 @@ export function OverviewWorkspace({
               Brightness
             </span>
             <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {settings.brightness}%
+              {telemetry.brightnessSource === 'pc-bridge' ? 'PC · ' : ''}
+              {telemetry.brightnessPct}%
             </span>
           </div>
           <input
             type="range"
             min={15}
             max={100}
-            value={settings.brightness}
+            value={telemetry.brightnessPct}
             onChange={(e) => onUpdateSettings({ brightness: Number(e.target.value) })}
             aria-label="Screen brightness"
             className="w-full accent-amber-500 cursor-pointer"
@@ -833,36 +902,50 @@ export function OverviewWorkspace({
         <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-white/10 dark:bg-[#12151C]">
           <div className="flex items-center justify-between text-xs mb-2">
             <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
-              <Volume2 className="h-3.5 w-3.5 text-amber-500" />
+              {telemetry.volumeMuted ? (
+                <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-amber-500" />
+              )}
               Audio Level
             </span>
             <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {settings.volume}%
+              {telemetry.volumeSource === 'pc-bridge' ? 'PC · ' : ''}
+              {telemetry.volumeMuted ? 'Muted' : `${telemetry.volumePct}%`}
             </span>
           </div>
           <input
             type="range"
             min={0}
             max={100}
-            value={settings.volume}
-            onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) })}
+            value={telemetry.volumePct}
+            onChange={(e) =>
+              onUpdateSettings({
+                volume: Number(e.target.value),
+                ...(Number(e.target.value) > 0 && settings.voiceMuted ? { voiceMuted: false } : {}),
+              })
+            }
             aria-label="Master audio volume"
             className="w-full accent-amber-500 cursor-pointer"
           />
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex items-center justify-between gap-2 dark:border-white/10 dark:bg-[#12151C]">
-          <div>
+          <div className="min-w-0">
             <p className="text-xs font-medium text-slate-900 dark:text-white">Wi-Fi Radio</p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {settings.wifi ? 'Connected' : 'Disabled'}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {!settings.wifi
+                ? 'Radio Off'
+                : !telemetry.online
+                ? 'Offline'
+                : telemetry.wifiSsid}
             </p>
           </div>
           <button
             type="button"
             onClick={() => onUpdateSettings({ wifi: !settings.wifi })}
-            className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-              settings.wifi
+            className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${
+              settings.wifi && telemetry.online
                 ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-white/[0.06] dark:text-slate-300'
             }`}
@@ -889,6 +972,241 @@ export function OverviewWorkspace({
           </button>
         </div>
       </div>
+
+      {/* Synchronized Battery, Connections & Live Time Panel */}
+      <section
+        aria-label="Synchronized device battery, connections, and time"
+        className="rounded-xl border border-slate-200 bg-white dark:border-white/10 dark:bg-[#12151C]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-white/10">
+          <div className="flex items-center gap-2">
+            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+              Synchronized Device State
+            </h2>
+            <span className="text-xs text-slate-400" aria-hidden="true">·</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {deviceTarget === 'pc' ? 'Workstation PC' : 'Mobile Phone'}
+            </span>
+          </div>
+          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {telemetry.dateString} · {telemetry.utcOffsetLabel}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 divide-y divide-slate-200 sm:grid-cols-2 sm:divide-y-0 xl:grid-cols-4 xl:divide-x dark:divide-white/10">
+          {/* 1. Battery & Life */}
+          <div className="p-4 space-y-2.5 sm:border-b sm:border-slate-200 xl:border-b-0 dark:sm:border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                {telemetry.charging ? (
+                  <BatteryCharging className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <BatteryFull className="h-3.5 w-3.5 text-amber-500" />
+                )}
+                <span>Battery &amp; Life</span>
+              </span>
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                {telemetry.batterySource === 'pc-bridge'
+                  ? 'PC Hardware'
+                  : telemetry.batterySource === 'browser'
+                  ? 'Live Sensor'
+                  : 'Profile'}
+              </span>
+            </div>
+
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="font-mono text-2xl font-semibold tracking-tight text-slate-900 dark:text-white tabular-nums">
+                {telemetry.batteryPct ?? settings.batteryPct}%
+              </span>
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
+                {telemetry.batteryLifeLabel}
+              </span>
+            </div>
+
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-white/[0.08]">
+              <div
+                style={{ width: `${Math.min(100, Math.max(0, telemetry.batteryPct ?? settings.batteryPct))}%` }}
+                className={`h-full transition-all duration-300 ${
+                  telemetry.charging
+                    ? 'bg-emerald-500'
+                    : (telemetry.batteryPct ?? settings.batteryPct) <= 20
+                    ? 'bg-red-500'
+                    : 'bg-amber-500'
+                }`}
+              />
+            </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 capitalize truncate">
+              Power profile: {settings.powerMode}
+              {telemetry.browserBatterySupported &&
+              telemetry.batterySource === 'pc-bridge' &&
+              telemetry.browserBatteryPct !== null
+                ? ` · This browser ${telemetry.browserBatteryPct}%`
+                : ''}
+            </p>
+          </div>
+
+          {/* 2. Wi-Fi & Network */}
+          <div className="p-4 space-y-2.5 sm:border-b sm:border-l sm:border-slate-200 xl:border-b-0 xl:border-l-0 dark:sm:border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                {settings.wifi && telemetry.online ? (
+                  <Wifi className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <WifiOff className="h-3.5 w-3.5 text-red-500" />
+                )}
+                <span>Wi-Fi &amp; Link</span>
+              </span>
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {telemetry.wifiSignalPct !== null
+                  ? `${telemetry.wifiSignalPct}% signal`
+                  : telemetry.effectiveType
+                  ? telemetry.effectiveType.toUpperCase()
+                  : telemetry.online
+                  ? 'Active'
+                  : 'Offline'}
+              </span>
+            </div>
+
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                {!settings.wifi
+                  ? 'Wi-Fi Radio Off'
+                  : !telemetry.online
+                  ? 'No Internet Connection'
+                  : telemetry.wifiSsid}
+              </p>
+              <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                {telemetry.downlinkMbps !== null
+                  ? `${telemetry.downlinkMbps} Mbps`
+                  : telemetry.ethernetConnected
+                  ? 'Ethernet Active'
+                  : telemetry.networkType}
+                {telemetry.rttMs !== null ? ` · ${telemetry.rttMs} ms RTT` : ''}
+                {telemetry.saveData ? ' · Data Saver' : ''}
+              </p>
+            </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {telemetry.ipv4Summary}
+            </p>
+          </div>
+
+          {/* 3. All Connections Matrix */}
+          <div className="p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                <Globe className="h-3.5 w-3.5 text-sky-500" />
+                <span>All Connections</span>
+              </span>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                {telemetry.serverReachable
+                  ? telemetry.serverLatencyMs !== null
+                    ? `API ${telemetry.serverLatencyMs}ms`
+                    : 'API Online'
+                  : 'API Offline'}
+              </span>
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">Internet / WAN</span>
+                <span
+                  className={`font-mono font-medium ${
+                    telemetry.online
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {telemetry.online ? 'Connected' : 'Offline'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">Bluetooth</span>
+                <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                  {telemetry.bluetoothEnabled ? 'On' : 'Off'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">PC Bridge</span>
+                <span
+                  className={`font-mono font-medium truncate ${
+                    telemetry.bridgeConnected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {telemetry.bridgeConnected
+                    ? telemetry.bridgeHost || 'Connected'
+                    : 'Standby'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">Ethernet</span>
+                <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                  {telemetry.ethernetConnected ? 'Linked' : 'Inactive'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* 4. Synchronized Live Time */}
+          <div className="p-4 space-y-2.5 sm:border-l sm:border-slate-200 xl:border-l-0 dark:sm:border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                <Clock className="h-3.5 w-3.5 text-amber-500" />
+                <span>Synchronized Time</span>
+              </span>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                {telemetry.utcOffsetLabel}
+              </span>
+            </div>
+
+            <p className="font-mono text-2xl font-semibold tracking-tight text-slate-900 dark:text-white tabular-nums">
+              {telemetry.timeString}
+            </p>
+
+            <div className="space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="truncate">{telemetry.timezone}</p>
+              <p className="truncate text-emerald-700 dark:text-emerald-400">
+                {telemetry.hostTimeDeltaLabel}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Synchronized Display & Audio Sub-bar */}
+        <div className="grid grid-cols-1 divide-y divide-slate-200 border-t border-slate-200 sm:grid-cols-2 sm:divide-y-0 sm:divide-x dark:divide-white/10 dark:border-white/10">
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
+              <Sun className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+              <span>Synchronized Brightness</span>
+            </span>
+            <span className="font-mono font-medium text-slate-900 dark:text-white tabular-nums">
+              {telemetry.brightnessPct}%{' '}
+              <span className="font-sans font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                · {telemetry.brightnessSource === 'pc-bridge' ? 'PC Hardware' : 'Profile'}
+              </span>
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
+              {telemetry.volumeMuted ? (
+                <VolumeX className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-sky-500 shrink-0" />
+              )}
+              <span>Synchronized Volume</span>
+            </span>
+            <span className="font-mono font-medium text-slate-900 dark:text-white tabular-nums">
+              {telemetry.volumeMuted ? 'Muted (0%)' : `${telemetry.volumePct}%`}{' '}
+              <span className="font-sans font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                · {telemetry.volumeSource === 'pc-bridge' ? 'PC Hardware' : 'Profile'}
+              </span>
+            </span>
+          </div>
+        </div>
+      </section>
 
       {/* AI Daily Briefing & Smart Routines */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4 dark:border-white/10 dark:bg-[#12151C]">

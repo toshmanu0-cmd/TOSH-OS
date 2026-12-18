@@ -1414,6 +1414,7 @@ interface CommandRequestBody {
   appContext?: Record<string, unknown>;
   userMemory?: Array<{ key: string; value: string; category: string }>;
   replyStyle?: 'concise' | 'detailed';
+  deviceTelemetry?: Record<string, unknown>;
   screenFrame?: string;
 }
 
@@ -1475,6 +1476,13 @@ async function startServer() {
         'Style: direct, warm-professional, intelligent, zero sci-fi clichés. Act like an executive chief of staff with full Siri-grade personal intelligence.',
         `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
+        ...(body.deviceTelemetry
+          ? [
+              `Synchronized Live Telemetry (Battery %, Battery Life/Charging, Wi-Fi/Cellular/Bluetooth/Bridge/Server Connections, Live Clock & Timezone): ${JSON.stringify(
+                body.deviceTelemetry
+              )}`,
+            ]
+          : []),
         `User Personal Memory (use automatically for names, home city weather, phone numbers, preferences): ${JSON.stringify(userMemory)}`,
         `Phone Contacts Directory (${contacts.length} contacts): ${JSON.stringify(contacts)}`,
         `App Authorization Matrix: ${JSON.stringify(apps.map((a) => ({ id: a.id, name: a.name, authorized: a.authorized })))}`,
@@ -2472,6 +2480,7 @@ async function startServer() {
       processName: string;
       title: string;
     }>;
+    hostTelemetry?: Record<string, unknown>;
     queue: BridgeQueuedAction[];
     recentExecutions: Array<{
       id: string;
@@ -2667,6 +2676,7 @@ async function startServer() {
       pcFiles: session.pcFiles || [],
       storageInfo: session.storageInfo,
       runningApps: session.runningApps || [],
+      hostTelemetry: session.hostTelemetry,
       pendingCount: session.queue.length,
       recentExecutions: session.recentExecutions,
     };
@@ -2825,7 +2835,7 @@ async function startServer() {
     res.json({ queued });
   });
 
-  app.get('/api/bridge/poll', (req, res) => {
+  const handleBridgePoll = (req: express.Request, res: express.Response) => {
     const { pairId, token } = extractBridgeAuth(req);
     const session = getOrHydrateBridgeSession(pairId, token);
     if (!session) {
@@ -2833,22 +2843,31 @@ async function startServer() {
       return;
     }
     session.lastSeen = Date.now();
-    if (typeof req.query.platform === 'string') {
-      session.agentPlatform = req.query.platform.slice(0, 32);
+    const rawPlatform = req.body?.platform ?? req.query.platform;
+    if (typeof rawPlatform === 'string') {
+      session.agentPlatform = rawPlatform.slice(0, 32);
     }
-    if (typeof req.query.hostname === 'string') {
-      session.agentHostname = req.query.hostname.slice(0, 64);
+    const rawHostname = req.body?.hostname ?? req.query.hostname;
+    if (typeof rawHostname === 'string') {
+      session.agentHostname = rawHostname.slice(0, 64);
     }
-    if (typeof req.query.folders === 'string' && req.query.folders.trim()) {
-      session.allowedFolders = req.query.folders
+    const rawFolders = req.body?.folders ?? req.query.folders;
+    if (typeof rawFolders === 'string' && rawFolders.trim()) {
+      session.allowedFolders = rawFolders
         .split('|')
         .map((s) => s.trim())
         .filter(Boolean)
         .slice(0, 12);
     }
+    if (req.body?.telemetry && typeof req.body.telemetry === 'object') {
+      session.hostTelemetry = req.body.telemetry as Record<string, unknown>;
+    }
     const batch = session.queue.splice(0, 10);
     res.json({ actions: batch });
-  });
+  };
+
+  app.get('/api/bridge/poll', handleBridgePoll);
+  app.post('/api/bridge/poll', handleBridgePoll);
 
   app.post('/api/bridge/ack', (req, res) => {
     const { pairId, token } = extractBridgeAuth(req);
@@ -2858,6 +2877,12 @@ async function startServer() {
       return;
     }
     session.lastSeen = Date.now();
+    if (req.body?.telemetry && typeof req.body.telemetry === 'object') {
+      session.hostTelemetry = {
+        ...(session.hostTelemetry || {}),
+        ...(req.body.telemetry as Record<string, unknown>),
+      };
+    }
     const results = Array.isArray(req.body?.results) ? req.body.results : [];
     const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     for (const r of results) {
@@ -3016,6 +3041,52 @@ async function runPowerShell(script, extraEnv) {
   return runSafe('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], extraEnv);
 }
 
+let lastKnownBrightnessPct = null;
+let lastKnownVolumePct = null;
+let lastKnownVolumeMuted = null;
+
+function buildWinAudioPsHelper() {
+  return [
+    'Add-Type -Language CSharp -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class ToshWinAudio {',
+    '  [ComImport, Guid("BCDE0395-E52F-467C-833D-C45792916923")] class DevEnum {}',
+    '  [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+    '  interface IDevEnum { int _0(); [PreserveSig] int GetDefault(int f, int r, out IDev d); }',
+    '  [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+    '  interface IDev { [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }',
+    '  [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+    '  interface IVol {',
+    '    int _0(); int _1(); int _2(); int _3();',
+    '    [PreserveSig] int SetScalar(float v, ref Guid ctx);',
+    '    int _5();',
+    '    [PreserveSig] int GetScalar(out float v);',
+    '    int _7(); int _8(); int _9(); int _10();',
+    '    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid ctx);',
+    '    [PreserveSig] int GetMute(out bool m);',
+    '  }',
+    '  static IVol Ep() {',
+    '    var e = (IDevEnum)(new DevEnum()); IDev d; e.GetDefault(0, 1, out d);',
+    '    Guid g = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"); object o;',
+    '    d.Activate(ref g, 23, IntPtr.Zero, out o); return (IVol)o;',
+    '  }',
+    '  public static string Get() {',
+    '    var ep = Ep(); float v; bool m; ep.GetScalar(out v); ep.GetMute(out m);',
+    '    return Math.Round(v * 100) + "|" + (m ? "1" : "0");',
+    '  }',
+    '  public static string Set(int pct) {',
+    '    var ep = Ep(); Guid ctx = Guid.Empty;',
+    '    float clamped = Math.Max(0f, Math.Min(1f, pct / 100f));',
+    '    ep.SetScalar(clamped, ref ctx);',
+    '    if (pct > 0) ep.SetMute(false, ref ctx);',
+    '    return Get();',
+    '  }',
+    '}',
+    '"@ -ErrorAction Stop;',
+  ].join(' ');
+}
+
 async function setBrightness(rawVal) {
   const level = Math.min(100, Math.max(0, Math.round(Number(rawVal))));
   if (Number.isNaN(level)) return { ok: false, note: 'invalid brightness value' };
@@ -3023,23 +3094,34 @@ async function setBrightness(rawVal) {
   if (platform === 'win32') {
     const psScript = \`$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($m) { $m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1; Brightness=\${level}} | Out-Null; 'ok' } else { exit 1 }\`;
     const r = await runPowerShell(psScript);
-    if (r.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    if (r.ok) {
+      lastKnownBrightnessPct = level;
+      return { ok: true, note: \`brightness=\${level}%\` };
+    }
     return { ok: false, note: \`brightness=\${level}% failed (desktop external monitor may require DDC/CI or laptop display)\` };
   }
 
   if (platform === 'darwin') {
     const r1 = await runSafe('brightness', [String(level / 100)]);
-    if (r1.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    if (r1.ok) {
+      lastKnownBrightnessPct = level;
+      return { ok: true, note: \`brightness=\${level}%\` };
+    }
     const steps = Math.round(level / 6.25);
-    const keyScript = \`tell application "System Events"\nrepeat 16 times\nkey code 145\nend repeat\nrepeat \${steps} times\nkey code 144\nend repeat\nend tell\`;
+    const keyScript = \`tell application "System Events"\\nrepeat 16 times\\nkey code 145\\nend repeat\\nrepeat \${steps} times\\nkey code 144\\nend repeat\\nend tell\`;
     const r2 = await runSafe('osascript', ['-e', keyScript]);
+    if (r2.ok) lastKnownBrightnessPct = level;
     return r2.ok ? { ok: true, note: \`brightness=\${level}%\` } : { ok: false, note: 'brightness failed on macOS' };
   }
 
   if (platform === 'linux') {
     const r1 = await runSafe('brightnessctl', ['set', \`\${level}%\`]);
-    if (r1.ok) return { ok: true, note: \`brightness=\${level}%\` };
+    if (r1.ok) {
+      lastKnownBrightnessPct = level;
+      return { ok: true, note: \`brightness=\${level}%\` };
+    }
     const r2 = await runSafe('gdbus', ['call', '--session', '--dest', 'org.gnome.SettingsDaemon.Power', '--object-path', '/org/gnome/SettingsDaemon/Power', '--method', 'org.freedesktop.DBus.Properties.Set', 'org.gnome.SettingsDaemon.Power.Screen', 'Brightness', \`<int32 \${level}>\`]);
+    if (r2.ok) lastKnownBrightnessPct = level;
     return r2.ok ? { ok: true, note: \`brightness=\${level}%\` } : { ok: false, note: 'brightnessctl not available on Linux' };
   }
 
@@ -3052,19 +3134,41 @@ async function setVolume(rawVal) {
 
   if (platform === 'darwin') {
     const r = await runSafe('osascript', ['-e', \`set volume output volume \${vol}\`]);
+    if (r.ok) {
+      lastKnownVolumePct = vol;
+      lastKnownVolumeMuted = vol === 0;
+    }
     return { ok: r.ok, note: \`volume=\${vol}%\` };
   }
   if (platform === 'linux') {
     let r = await runSafe('pactl', ['set-sink-volume', '@DEFAULT_SINK@', \`\${vol}%\`]);
+    if (r.ok && vol > 0) await runSafe('pactl', ['set-sink-mute', '@DEFAULT_SINK@', '0']);
     if (!r.ok) r = await runSafe('amixer', ['-D', 'pulse', 'sset', 'Master', \`\${vol}%\`]);
+    if (r.ok) {
+      lastKnownVolumePct = vol;
+      lastKnownVolumeMuted = vol === 0;
+    }
     return { ok: r.ok, note: \`volume=\${vol}%\` };
   }
   if (platform === 'win32') {
+    const comCmd = \`\${buildWinAudioPsHelper()} [ToshWinAudio]::Set(\${vol})\`;
+    const rCom = await runPowerShell(comCmd);
+    if (rCom.ok && rCom.stdout && rCom.stdout.includes('|')) {
+      const [vStr, mStr] = rCom.stdout.trim().split('|');
+      const vNum = Number(vStr);
+      lastKnownVolumePct = Number.isFinite(vNum) ? Math.min(100, Math.max(0, vNum)) : vol;
+      lastKnownVolumeMuted = mStr === '1';
+      return { ok: true, note: \`volume=\${lastKnownVolumePct}%\` };
+    }
     const steps = Math.round(vol / 2);
     const psCmd = vol === 0
       ? '$w=New-Object -ComObject WScript.Shell;1..50|%{$w.SendKeys([char]174)}'
       : \`$w=New-Object -ComObject WScript.Shell;1..50|%{$w.SendKeys([char]174)};1..\${steps}|%{$w.SendKeys([char]175)}\`;
     const r = await runPowerShell(psCmd);
+    if (r.ok) {
+      lastKnownVolumePct = vol;
+      lastKnownVolumeMuted = vol === 0;
+    }
     return { ok: r.ok, note: \`volume=\${vol}%\` };
   }
   return { ok: false, note: 'volume unsupported' };
@@ -3958,7 +4062,9 @@ async function handleOrganizeFiles(p) {
 async function executeAction(action) {
   if (action.tool === 'update_system_setting') {
     const res = await applySettings(action.payload || {});
-    return { id: action.id, ok: res.ok, summary: \`PC: \${res.summary}\` };
+    lastTelemetryAt = 0;
+    const telemetry = await collectHostTelemetry();
+    return { id: action.id, ok: res.ok, summary: \`PC: \${res.summary}\`, telemetry };
   }
   if (action.tool === 'organize_files') {
     const res = await handleOrganizeFiles(action.payload || {});
@@ -3982,14 +4088,245 @@ async function executeAction(action) {
 }
 
 let consecutiveErrors = 0;
+let cachedTelemetry = null;
+let lastTelemetryAt = 0;
+
+async function collectHostTelemetry() {
+  const nowMs = Date.now();
+  if (cachedTelemetry && nowMs - lastTelemetryAt < 6000) {
+    return {
+      ...cachedTelemetry,
+      hostTimeIso: new Date().toISOString(),
+      hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
+      uptimeSeconds: Math.round(os.uptime()),
+      collectedAt: new Date().toISOString(),
+    };
+  }
+
+  let batteryPct = null;
+  let charging = null;
+  let estimatedMinutes = null;
+  let powerSource = 'Unknown';
+  let brightnessPct = lastKnownBrightnessPct;
+  let volumePct = lastKnownVolumePct;
+  let volumeMuted = lastKnownVolumeMuted;
+  let wifiConnected = false;
+  let wifiSsid = '';
+  let wifiSignalPct = null;
+  let wifiStandard = '';
+  let ethernetConnected = false;
+  let bluetoothEnabled = null;
+
+  const nets = os.networkInterfaces();
+  const ipv4Addresses = [];
+  for (const [ifName, list] of Object.entries(nets)) {
+    for (const info of list || []) {
+      if (!info.internal && info.family === 'IPv4') {
+        ipv4Addresses.push({ iface: ifName, address: info.address });
+        if (/ethernet|eth|en0|enp/i.test(ifName)) ethernetConnected = true;
+      }
+    }
+  }
+
+  if (platform === 'win32') {
+    const batAndBrightRes = await runPowerShell(
+      \`$b = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; $br = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness; $bStr = if ($b) { "$($b.EstimatedChargeRemaining)|$($b.BatteryStatus)|$($b.EstimatedRunTime)" } else { "NO_BATT" }; $brStr = if ($null -ne $br) { [string]$br } else { "NO_BR" }; "$bStr;;$brStr"\`
+    );
+    if (batAndBrightRes.ok && batAndBrightRes.stdout) {
+      const [batPart, brPart] = batAndBrightRes.stdout.trim().split(';;');
+      if (batPart && !batPart.includes('NO_BATT')) {
+        const [pctStr, statusStr, minStr] = batPart.split('|');
+        const pct = Number(pctStr);
+        const status = Number(statusStr);
+        const mins = Number(minStr);
+        if (Number.isFinite(pct)) batteryPct = Math.min(100, Math.max(0, pct));
+        charging = status === 2 || status === 6 || status === 7 || status === 8;
+        powerSource = charging ? 'AC' : 'Battery';
+        if (!charging && Number.isFinite(mins) && mins > 0 && mins < 10000) {
+          estimatedMinutes = mins;
+        }
+      } else if (batPart?.includes('NO_BATT')) {
+        powerSource = 'AC';
+      }
+      if (brPart && !brPart.includes('NO_BR')) {
+        const brNum = Number(brPart);
+        if (Number.isFinite(brNum)) {
+          brightnessPct = Math.min(100, Math.max(0, Math.round(brNum)));
+          lastKnownBrightnessPct = brightnessPct;
+        }
+      }
+    }
+
+    const audioRes = await runPowerShell(\`\${buildWinAudioPsHelper()} [ToshWinAudio]::Get()\`);
+    if (audioRes.ok && audioRes.stdout && audioRes.stdout.includes('|')) {
+      const [vStr, mStr] = audioRes.stdout.trim().split('|');
+      const vNum = Number(vStr);
+      if (Number.isFinite(vNum)) {
+        volumePct = Math.min(100, Math.max(0, Math.round(vNum)));
+        lastKnownVolumePct = volumePct;
+      }
+      volumeMuted = mStr === '1';
+      lastKnownVolumeMuted = volumeMuted;
+    }
+
+    const wlan = await runSafe('netsh', ['wlan', 'show', 'interfaces']);
+    if (wlan.ok && wlan.stdout) {
+      const stateMatch = wlan.stdout.match(/^\\s*State\\s*:\\s*(.+)$/mi);
+      const ssidMatch = wlan.stdout.match(/^\\s*SSID\\s*:\\s*(.+)$/mi);
+      const sigMatch = wlan.stdout.match(/^\\s*Signal\\s*:\\s*(\\d+)%/mi);
+      const radioMatch = wlan.stdout.match(/^\\s*Radio type\\s*:\\s*(.+)$/mi);
+      wifiConnected = Boolean(stateMatch && /connected/i.test(stateMatch[1]) && !/disconnected/i.test(stateMatch[1]));
+      if (ssidMatch && ssidMatch[1]) wifiSsid = ssidMatch[1].trim();
+      if (sigMatch && sigMatch[1]) wifiSignalPct = Number(sigMatch[1]);
+      if (radioMatch && radioMatch[1]) wifiStandard = radioMatch[1].trim();
+    }
+
+    const btPs = await runPowerShell(
+      \`Add-Type -AssemblyName System.Runtime.WindowsRuntime; $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*' })[0]; Function Await($t,$r){$m=$asTaskGeneric.MakeGenericMethod($r);$n=$m.Invoke($null,@($t));$n.Wait(-1)|Out-Null;$n.Result}; [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]|Out-Null; $rs=Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]); $bt=$rs|Where-Object{$_.Kind -eq 'Bluetooth'}|Select-Object -First 1; if($bt){$bt.State.ToString()}\`
+    );
+    if (btPs.ok && btPs.stdout) {
+      if (/on/i.test(btPs.stdout)) bluetoothEnabled = true;
+      else if (/off/i.test(btPs.stdout)) bluetoothEnabled = false;
+    }
+  } else if (platform === 'darwin') {
+    const pm = await runSafe('pmset', ['-g', 'batt']);
+    if (pm.ok && pm.stdout) {
+      const mPct = pm.stdout.match(/(\\d+)%/);
+      if (mPct) batteryPct = Number(mPct[1]);
+      charging = /AC Power|charging|charged/i.test(pm.stdout) && !/discharging/i.test(pm.stdout);
+      powerSource = /AC Power/i.test(pm.stdout) ? 'AC' : 'Battery';
+      const mTime = pm.stdout.match(/(\\d+):(\\d+) remaining/);
+      if (mTime) estimatedMinutes = Number(mTime[1]) * 60 + Number(mTime[2]);
+    }
+    const macVol = await runSafe('osascript', ['-e', 'get {output volume, output muted} of (get volume settings)']);
+    if (macVol.ok && macVol.stdout) {
+      const parts = macVol.stdout.split(',').map((s) => s.trim());
+      const vNum = Number(parts[0]);
+      if (Number.isFinite(vNum)) {
+        volumePct = Math.min(100, Math.max(0, Math.round(vNum)));
+        lastKnownVolumePct = volumePct;
+      }
+      if (parts[1]) {
+        volumeMuted = parts[1] === 'true';
+        lastKnownVolumeMuted = volumeMuted;
+      }
+    }
+    const macBr = await runSafe('brightness', ['-l']);
+    if (macBr.ok && macBr.stdout) {
+      const mBr = macBr.stdout.match(/brightness\\s+([0-9.]+)/i);
+      if (mBr) {
+        const bNum = Math.round(Number(mBr[1]) * 100);
+        if (Number.isFinite(bNum)) {
+          brightnessPct = Math.min(100, Math.max(0, bNum));
+          lastKnownBrightnessPct = brightnessPct;
+        }
+      }
+    }
+    const air = await runSafe('networksetup', ['-getairportnetwork', 'en0']);
+    if (air.ok && air.stdout && !/not associated/i.test(air.stdout)) {
+      wifiConnected = true;
+      wifiSsid = air.stdout.replace(/^Current Wi-Fi Network:\\s*/i, '').trim();
+    }
+    const bt = await runSafe('blueutil', ['-p']);
+    if (bt.ok) bluetoothEnabled = bt.stdout.trim() === '1';
+  } else {
+    const upw = await runSafe('sh', ['-c', 'cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1']);
+    if (upw.ok && upw.stdout && /^\\d+$/.test(upw.stdout.trim())) {
+      batteryPct = Number(upw.stdout.trim());
+      const st = await runSafe('sh', ['-c', 'cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -n1']);
+      charging = /charging|full/i.test(st.stdout || '');
+      powerSource = charging ? 'AC' : 'Battery';
+    }
+    const linBr = await runSafe('sh', ['-c', 'b=$(cat /sys/class/backlight/*/brightness 2>/dev/null | head -n1); m=$(cat /sys/class/backlight/*/max_brightness 2>/dev/null | head -n1); if [ -n "$b" ] && [ -n "$m" ] && [ "$m" -gt 0 ]; then echo $((b * 100 / m)); fi']);
+    if (linBr.ok && linBr.stdout && /^\\d+$/.test(linBr.stdout.trim())) {
+      brightnessPct = Math.min(100, Math.max(0, Number(linBr.stdout.trim())));
+      lastKnownBrightnessPct = brightnessPct;
+    }
+    const linVol = await runSafe('pactl', ['get-sink-volume', '@DEFAULT_SINK@']);
+    if (linVol.ok && linVol.stdout) {
+      const mVol = linVol.stdout.match(/(\\d+)%/);
+      if (mVol) {
+        volumePct = Math.min(100, Math.max(0, Number(mVol[1])));
+        lastKnownVolumePct = volumePct;
+      }
+      const linMute = await runSafe('pactl', ['get-sink-mute', '@DEFAULT_SINK@']);
+      if (linMute.ok && linMute.stdout) {
+        volumeMuted = /yes/i.test(linMute.stdout);
+        lastKnownVolumeMuted = volumeMuted;
+      }
+    } else {
+      const amx = await runSafe('amixer', ['get', 'Master']);
+      if (amx.ok && amx.stdout) {
+        const mVol = amx.stdout.match(/\\[(\\d+)%\\]/);
+        if (mVol) {
+          volumePct = Math.min(100, Math.max(0, Number(mVol[1])));
+          lastKnownVolumePct = volumePct;
+        }
+        volumeMuted = /\\[off\\]/i.test(amx.stdout);
+        lastKnownVolumeMuted = volumeMuted;
+      }
+    }
+    const nm = await runSafe('nmcli', ['-t', '-f', 'active,ssid,signal', 'dev', 'wifi']);
+    if (nm.ok && nm.stdout) {
+      const activeLine = nm.stdout.split('\\n').find((l) => l.startsWith('yes:'));
+      if (activeLine) {
+        const [, ssid, sig] = activeLine.split(':');
+        wifiConnected = true;
+        wifiSsid = ssid || 'Wi-Fi';
+        if (sig && /^\\d+$/.test(sig)) wifiSignalPct = Number(sig);
+      }
+    }
+    const bt = await runSafe('bluetoothctl', ['show']);
+    if (bt.ok && bt.stdout) {
+      bluetoothEnabled = /Powered:\\s*yes/i.test(bt.stdout);
+    }
+  }
+
+  cachedTelemetry = {
+    batteryPct,
+    charging,
+    estimatedMinutes,
+    powerSource,
+    brightnessPct,
+    volumePct,
+    volumeMuted,
+    wifiConnected,
+    wifiSsid,
+    wifiSignalPct,
+    wifiStandard,
+    ethernetConnected,
+    bluetoothEnabled,
+    ipv4Addresses: ipv4Addresses.slice(0, 4),
+  };
+  lastTelemetryAt = nowMs;
+
+  return {
+    ...cachedTelemetry,
+    hostTimeIso: new Date().toISOString(),
+    hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
+    uptimeSeconds: Math.round(os.uptime()),
+    collectedAt: new Date().toISOString(),
+  };
+}
 
 async function pollLoop() {
   let nextDelayMs = 1200;
   try {
     const foldersParam = cfg.allowedRoots.join('|');
-    const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}&platform=\${encodeURIComponent(platform)}&hostname=\${encodeURIComponent(hostname)}&folders=\${encodeURIComponent(foldersParam)}\`;
+    const telemetry = await collectHostTelemetry();
+    const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}\`;
     const res = await fetch(url, {
-      headers: { Authorization: \`Bearer \${cfg.token}\` },
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: \`Bearer \${cfg.token}\`,
+      },
+      body: JSON.stringify({
+        platform,
+        hostname,
+        folders: foldersParam,
+        telemetry,
+      }),
       signal: AbortSignal.timeout(10000),
     });
     if (res.ok) {
@@ -3997,9 +4334,14 @@ async function pollLoop() {
       const data = await res.json();
       if (Array.isArray(data.actions) && data.actions.length > 0) {
         const results = [];
+        let ackTelemetry = null;
         for (const act of data.actions) {
           console.log('[TOSH PC Agent] Executing:', act.summary);
           const result = await executeAction(act);
+          if (result.telemetry) {
+            ackTelemetry = result.telemetry;
+            delete result.telemetry;
+          }
           console.log('[TOSH PC Agent] Result:', result.ok ? 'OK' : 'WARN', '-', result.summary);
           results.push(result);
         }
@@ -4009,7 +4351,10 @@ async function pollLoop() {
             'Content-Type': 'application/json',
             Authorization: \`Bearer \${cfg.token}\`,
           },
-          body: JSON.stringify({ results }),
+          body: JSON.stringify({
+            results,
+            ...(ackTelemetry ? { telemetry: ackTelemetry } : {}),
+          }),
           signal: AbortSignal.timeout(10000),
         });
       }
@@ -4030,7 +4375,7 @@ async function pollLoop() {
   setTimeout(pollLoop, nextDelayMs);
 }
 
-console.log(\`TOSH PC Companion Agent v3.0 online (\${hostname} · \${platform})\`);
+console.log(\`TOSH PC Companion Agent v4.0 online (\${hostname} · \${platform})\`);
 console.log(\`Permitted folders: \${cfg.allowedRoots.join(', ')}\`);
 pollLoop();
 `;

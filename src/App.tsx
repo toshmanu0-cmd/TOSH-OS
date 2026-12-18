@@ -15,6 +15,7 @@ import { SystemSettingsPanel } from './components/SystemSettingsPanel';
 import { TopBar } from './components/TopBar';
 import { ToshConsole } from './components/ToshConsole';
 import { ToshVoiceHud } from './components/ToshVoiceHud';
+import { useDeviceTelemetry } from './hooks/useDeviceTelemetry';
 import {
   INITIAL_APPS,
   INITIAL_CONTACTS,
@@ -215,6 +216,7 @@ export default function App() {
   const speakAnimRef = useRef<number>(0);
   const bridgePatchQueueRef = useRef<Record<string, unknown>>({});
   const bridgePatchTimerRef = useRef<number | null>(null);
+  const lastHardwarePushAtRef = useRef<Partial<Record<keyof SystemSettings, number>>>({});
   const localFileHandlesRef = useRef<Map<string, LocalFileHandleEntry>>(new Map());
   const localRootHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
   const seenBridgeExecIdsRef = useRef<Set<string>>(new Set());
@@ -224,6 +226,86 @@ export default function App() {
 
   const activeSettings = settingsByDevice[deviceTarget];
   const filesAuthorized = apps.find((a) => a.id === 'files')?.authorized ?? true;
+  const telemetry = useDeviceTelemetry({
+    deviceTarget,
+    settings: activeSettings,
+    bridgeStatus,
+  });
+
+  // Live volume sync for active spoken audio playback
+  useEffect(() => {
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.volume = activeSettings.voiceMuted
+        ? 0
+        : Math.min(1, Math.max(0, activeSettings.volume / 100));
+    }
+  }, [activeSettings.voiceMuted, activeSettings.volume]);
+
+  // Keep persisted device battery / radio indicators synchronized with real OS sensors
+  useEffect(() => {
+    if (telemetry.browserBatterySupported && telemetry.browserBatteryPct !== null) {
+      setSettingsByDevice((prev) => {
+        const phoneSame = prev.phone.batteryPct === telemetry.browserBatteryPct;
+        const pcSame = bridgeStatus?.connected || prev.pc.batteryPct === telemetry.browserBatteryPct;
+        if (phoneSame && pcSame) return prev;
+        return {
+          ...prev,
+          phone: { ...prev.phone, batteryPct: telemetry.browserBatteryPct! },
+          ...(bridgeStatus?.connected
+            ? {}
+            : { pc: { ...prev.pc, batteryPct: telemetry.browserBatteryPct! } }),
+        };
+      });
+    }
+  }, [bridgeStatus?.connected, telemetry.browserBatteryPct, telemetry.browserBatterySupported]);
+
+  useEffect(() => {
+    const host = bridgeStatus?.connected ? bridgeStatus.hostTelemetry : undefined;
+    if (!host) return;
+    const now = Date.now();
+    const isCooling = (key: keyof SystemSettings) =>
+      now - (lastHardwarePushAtRef.current[key] || 0) < 4500;
+
+    setSettingsByDevice((prev) => {
+      const nextPc = { ...prev.pc };
+      let changed = false;
+      if (typeof host.batteryPct === 'number' && nextPc.batteryPct !== host.batteryPct) {
+        nextPc.batteryPct = host.batteryPct;
+        changed = true;
+      }
+      if (
+        typeof host.wifiConnected === 'boolean' &&
+        !isCooling('wifi') &&
+        nextPc.wifi !== host.wifiConnected
+      ) {
+        nextPc.wifi = host.wifiConnected;
+        changed = true;
+      }
+      if (
+        typeof host.bluetoothEnabled === 'boolean' &&
+        !isCooling('bluetooth') &&
+        nextPc.bluetooth !== host.bluetoothEnabled
+      ) {
+        nextPc.bluetooth = host.bluetoothEnabled;
+        changed = true;
+      }
+      if (typeof host.brightnessPct === 'number' && !isCooling('brightness')) {
+        const clampedBrightness = Math.min(100, Math.max(15, Math.round(host.brightnessPct)));
+        if (nextPc.brightness !== clampedBrightness) {
+          nextPc.brightness = clampedBrightness;
+          changed = true;
+        }
+      }
+      if (typeof host.volumePct === 'number' && !isCooling('volume')) {
+        const clampedVolume = Math.min(100, Math.max(0, Math.round(host.volumePct)));
+        if (nextPc.volume !== clampedVolume) {
+          nextPc.volume = clampedVolume;
+          changed = true;
+        }
+      }
+      return changed ? { ...prev, pc: nextPc } : prev;
+    });
+  }, [bridgeStatus?.connected, bridgeStatus?.hostTelemetry]);
 
   useEffect(() => {
     try {
@@ -456,9 +538,11 @@ export default function App() {
           'screenLock',
         ];
         let hasHardwareChange = false;
+        const pushNow = Date.now();
         for (const k of hardwareKeys) {
           if (patch[k] !== undefined) {
             bridgePatchQueueRef.current[k] = patch[k];
+            lastHardwarePushAtRef.current[k] = pushNow;
             hasHardwareChange = true;
           }
         }
@@ -529,7 +613,7 @@ export default function App() {
         }
         try {
           const utt = new SpeechSynthesisUtterance(clean.slice(0, 500));
-          utt.volume = Math.min(1, Math.max(0.1, activeSettings.volume / 100));
+          utt.volume = activeSettings.voiceMuted ? 0 : Math.min(1, Math.max(0, activeSettings.volume / 100));
           utt.rate = 1.02;
           let tick = 0;
           const anim = () => {
@@ -645,7 +729,7 @@ export default function App() {
     ctx.fillStyle = '#E59A3C';
     ctx.font = '500 16px monospace';
     ctx.fillText(
-      `Brightness: ${activeSettings.brightness}% | Volume: ${activeSettings.volume}% | Night Shift: ${activeSettings.nightShift ? 'ON' : 'OFF'} | Power: ${activeSettings.powerMode}`,
+      `${telemetry.timeString} | Battery: ${telemetry.batteryPct ?? activeSettings.batteryPct}% (${telemetry.batteryLifeLabel}) | Wi-Fi: ${telemetry.wifiSsid} | Brightness: ${activeSettings.brightness}%`,
       64,
       124
     );
@@ -662,7 +746,7 @@ export default function App() {
     });
 
     return canvas.toDataURL('image/jpeg', 0.85);
-  }, [activeSettings, deviceTarget, emails, files, tasks, terminalLines]);
+  }, [activeSettings, deviceTarget, emails, files, tasks, telemetry, terminalLines]);
 
   const applyExecutedActions = useCallback(
     (actions: ExecutedAction[]) => {
@@ -697,6 +781,12 @@ export default function App() {
           }
           if (typeof p.activeWindow === 'string') {
             patch.activeWindow = p.activeWindow as AppId;
+          }
+          if (target === 'pc') {
+            const pushNow = Date.now();
+            (['brightness', 'volume', 'wifi', 'bluetooth'] as const).forEach((k) => {
+              if (patch[k] !== undefined) lastHardwarePushAtRef.current[k] = pushNow;
+            });
           }
           updateSettings(patch, target, { skipBridgeSync: true });
         } else if (act.tool === 'organize_files') {
@@ -1155,7 +1245,7 @@ export default function App() {
               setActiveTrackIndex((i) => (i - 1 + mediaTracks.length) % mediaTracks.length);
               setIsMediaPlaying(true);
             } else if (cmd === 'mute') {
-              updateSettings({ volume: 0 }, deviceTarget, { skipBridgeSync: true });
+              updateSettings({ volume: 0 }, deviceTarget);
             } else if (cmd === 'select_track') {
               const q = String(p.trackQuery || '').toLowerCase();
               const idx = mediaTracks.findIndex((tr) => tr.title.toLowerCase().includes(q));
@@ -1300,6 +1390,7 @@ export default function App() {
               category: m.category,
             })),
             replyStyle: activeSettings.replyStyle || 'concise',
+            deviceTelemetry: telemetry,
             screenFrame: frameToSend || undefined,
           }),
         });
@@ -1389,6 +1480,7 @@ export default function App() {
       routines,
       speakText,
       tasks,
+      telemetry,
       timers,
       turns,
     ]
@@ -1833,16 +1925,20 @@ export default function App() {
       }
 
       if (lower === 'date' || lower === 'time') {
-        appendLines([new Date().toString()]);
+        appendLines([
+          `${telemetry.timeString} · ${telemetry.dateString} (${telemetry.timezone}, ${telemetry.utcOffsetLabel})`,
+          telemetry.hostTimeDeltaLabel,
+        ]);
         return;
       }
 
-      if (lower === 'status') {
+      if (lower === 'status' || lower === 'battery' || lower === 'connections' || lower === 'wifi') {
         const authCount = apps.filter((a) => a.authorized).length;
         appendLines([
-          `target: ${deviceTarget.toUpperCase()} | host: ${bridgeStatus?.connected ? `${bridgeStatus.agentHostname} (${bridgeStatus.agentPlatform})` : 'browser/PWA'}`,
-          `brightness: ${activeSettings.brightness}% | volume: ${activeSettings.volume}% | wifi: ${activeSettings.wifi ? 'ON' : 'OFF'} | bluetooth: ${activeSettings.bluetooth ? 'ON' : 'OFF'} | dnd: ${activeSettings.doNotDisturb ? 'ON' : 'OFF'}`,
-          `modules: ${authCount}/${apps.length} authorized | files: ${files.length} indexed | active timers: ${timers.length}`,
+          `time: ${telemetry.timeString} (${telemetry.timezone}, ${telemetry.utcOffsetLabel}) | ${telemetry.hostTimeDeltaLabel}`,
+          `battery: ${telemetry.batteryPct ?? activeSettings.batteryPct}% (${telemetry.batteryLifeLabel}, source: ${telemetry.batterySource}) | power: ${activeSettings.powerMode}`,
+          `connections: WAN=${telemetry.online ? 'ONLINE' : 'OFFLINE'} | Wi-Fi=${telemetry.wifiEnabled ? telemetry.wifiSsid : 'OFF'}${telemetry.wifiSignalPct !== null ? ` (${telemetry.wifiSignalPct}%)` : ''} | BT=${telemetry.bluetoothEnabled ? 'ON' : 'OFF'} | Bridge=${telemetry.bridgeConnected ? telemetry.bridgeHost : 'standby'} | API=${telemetry.serverReachable ? `${telemetry.serverLatencyMs ?? '?'}ms` : 'down'}`,
+          `target: ${deviceTarget.toUpperCase()} | brightness: ${activeSettings.brightness}% | volume: ${activeSettings.volume}% | modules: ${authCount}/${apps.length} | files: ${files.length}`,
         ]);
         return;
       }
@@ -2013,6 +2109,7 @@ export default function App() {
       filesAuthorized,
       pairing,
       sendCommand,
+      telemetry,
       timers.length,
       updateSettings,
     ]
@@ -2279,10 +2376,10 @@ export default function App() {
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900 transition-colors dark:bg-[#0B0D11] dark:text-[#F3F5F8]">
       <OfflineIndicator />
       {/* Subtle Real-Time Display Brightness & Night Shift Overlay */}
-      {activeSettings.brightness < 100 && (
+      {telemetry.brightnessPct < 100 && (
         <div
           aria-hidden="true"
-          style={{ opacity: Math.min(0.55, (100 - activeSettings.brightness) / 140) }}
+          style={{ opacity: Math.min(0.28, (100 - telemetry.brightnessPct) / 260) }}
           className="pointer-events-none fixed inset-0 z-40 bg-black transition-opacity duration-200"
         />
       )}
@@ -2350,6 +2447,7 @@ export default function App() {
                 callHistory={callHistory}
                 onCallContact={(target) => handleCallContact(target, false)}
                 onAddContact={handleAddContact}
+                telemetry={telemetry}
                 viewportRef={viewportRef}
               />
             )}
@@ -2565,6 +2663,7 @@ export default function App() {
                   ])
                 }
                 onRemoveMemory={(id) => setMemoryFacts((prev) => prev.filter((m) => m.id !== id))}
+                telemetry={telemetry}
               />
             )}
 
@@ -2733,6 +2832,7 @@ export default function App() {
           if (frame) setAttachedScreenFrame(frame);
         }}
         hasScreenAttached={Boolean(attachedScreenFrame)}
+        telemetry={telemetry}
         onClose={handleCloseLiveTalk}
       />
     </div>

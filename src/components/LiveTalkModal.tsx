@@ -14,7 +14,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { ConversationTurn } from '../types/tosh';
+import { ConversationTurn, SynchronizedDeviceTelemetry } from '../types/tosh';
 import { sanitizeActionUrl } from '../utils/assistantHelpers';
 import { CoreState, ProteusEmblem } from './AcousticCore';
 
@@ -33,6 +33,7 @@ interface LiveTalkModalProps {
   onStopSpeaking: () => void;
   onAttachScreen: () => void;
   hasScreenAttached: boolean;
+  telemetry?: SynchronizedDeviceTelemetry;
   onClose: () => void;
 }
 
@@ -53,6 +54,7 @@ export function LiveTalkModal({
   onStopSpeaking,
   onAttachScreen,
   hasScreenAttached,
+  telemetry,
   onClose,
 }: LiveTalkModalProps) {
   useEffect(() => {
@@ -129,6 +131,14 @@ export function LiveTalkModal({
               {statusText}
               {handsFreeLoop ? ' · Hands-free loop on' : ''}
             </p>
+            {telemetry && (
+              <p className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                {telemetry.timeString} · Battery {telemetry.batteryPct ?? '--'}% · Bright{' '}
+                {telemetry.brightnessPct}% · Vol{' '}
+                {telemetry.volumeMuted ? 'Muted' : `${telemetry.volumePct}%`} ·{' '}
+                {telemetry.online ? (telemetry.wifiEnabled ? telemetry.wifiSsid : 'Wi-Fi Off') : 'Offline'}
+              </p>
+            )}
           </div>
 
           <button

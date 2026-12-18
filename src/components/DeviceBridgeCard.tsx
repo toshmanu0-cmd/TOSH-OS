@@ -10,7 +10,7 @@ import {
   Smartphone,
   Unplug,
 } from 'lucide-react';
-import { PcStorageInfo, RunningPcApp, VirtualFile } from '../types/tosh';
+import { HostTelemetry, PcStorageInfo, RunningPcApp, VirtualFile } from '../types/tosh';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export interface BridgePairingState {
@@ -27,6 +27,7 @@ export interface BridgeStatusInfo {
   pcFiles?: VirtualFile[];
   storageInfo?: PcStorageInfo;
   runningApps?: RunningPcApp[];
+  hostTelemetry?: HostTelemetry;
   pendingCount: number;
   recentExecutions: Array<{
     id: string;
