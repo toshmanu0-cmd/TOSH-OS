@@ -1410,7 +1410,12 @@ export default function App() {
       try {
         const res = await fetch('/api/tosh/command', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'TOSH-App',
+            ...(pairing?.token ? { 'X-Bridge-Token': pairing.token } : {}),
+          },
           signal: controller.signal,
           body: JSON.stringify({
             prompt,
@@ -1467,7 +1472,10 @@ export default function App() {
             replyStyle: activeSettings.replyStyle || 'concise',
             deviceTelemetry: telemetry,
             pcBridgeConnected: Boolean(bridgeStatus?.connected),
+            pairId: pairing?.pairId,
+            bridgeToken: pairing?.token,
             allowedPcFolders: bridgeStatus?.allowedFolders || [],
+            runningApps: bridgeStatus?.runningApps || [],
             ...(typeof voiceConfidence === 'number' ? { voiceConfidence } : {}),
             screenFrame: frameToSend || undefined,
           }),
@@ -1552,6 +1560,7 @@ export default function App() {
       attachedScreenFrame,
       bridgeStatus?.allowedFolders,
       bridgeStatus?.connected,
+      bridgeStatus?.runningApps,
       contacts,
       deviceTarget,
       emails,
@@ -1563,6 +1572,8 @@ export default function App() {
       mediaTracks,
       memoryFacts,
       notes,
+      pairing?.pairId,
+      pairing?.token,
       routines,
       speakText,
       tasks,
@@ -1900,13 +1911,23 @@ export default function App() {
       try {
         const res = await fetch('/api/tosh/command', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'TOSH-App',
+            ...(pairing?.token ? { 'X-Bridge-Token': pairing.token } : {}),
+          },
           signal: controller.signal,
           body: JSON.stringify({
             prompt,
             deviceTarget,
             systemState: activeSettings,
             apps: apps.map((a) => ({ id: a.id, name: a.name, authorized: a.authorized })),
+            pcBridgeConnected: Boolean(bridgeStatus?.connected),
+            pairId: pairing?.pairId,
+            bridgeToken: pairing?.token,
+            allowedPcFolders: bridgeStatus?.allowedFolders || [],
+            runningApps: bridgeStatus?.runningApps || [],
             screenFrame: dataUrl,
           }),
         });
@@ -1970,7 +1991,7 @@ export default function App() {
         setIsProcessing(false);
       }
     },
-    [activeSettings, applyExecutedActions, apps, deviceTarget, speakText]
+    [activeSettings, applyExecutedActions, apps, bridgeStatus?.allowedFolders, bridgeStatus?.connected, bridgeStatus?.runningApps, deviceTarget, pairing?.pairId, pairing?.token, speakText]
   );
 
   const coreState: CoreState = isProcessing

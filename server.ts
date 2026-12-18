@@ -1500,6 +1500,8 @@ interface CommandRequestBody {
   replyStyle?: 'concise' | 'detailed';
   deviceTelemetry?: Record<string, unknown>;
   pcBridgeConnected?: boolean;
+  pairId?: string;
+  bridgeToken?: string;
   allowedPcFolders?: string[];
   runningApps?: Array<{ processName: string; title: string }>;
   voiceConfidence?: number;
@@ -1559,9 +1561,24 @@ async function startServer() {
       const deviceTarget = body.deviceTarget === 'phone' ? 'phone' : 'pc';
       const apps = Array.isArray(body.apps) ? body.apps : [];
       const appMap = new Map<string, AppPayloadItem>(apps.map((a) => [a.id, a]));
-      const pcBridgeConnected = Boolean(body.pcBridgeConnected);
-      const allowedPcFolders = Array.isArray(body.allowedPcFolders) ? body.allowedPcFolders : [];
-      const runningApps = Array.isArray(body.runningApps) ? body.runningApps.slice(0, 25) : [];
+
+      // Verify bridge connection using BOTH client state and live server bridge session
+      const auth = extractBridgeAuth(req);
+      const explicitPairId = String(body.pairId || auth.pairId || '').trim();
+      const explicitToken = String(body.bridgeToken || auth.token || '').trim();
+      const serverSession = getOrHydrateBridgeSession(explicitPairId, explicitToken);
+      const serverBridgeStatus = serverSession ? buildBridgeStatusPayload(serverSession) : null;
+      const pcBridgeConnected = Boolean(body.pcBridgeConnected) || Boolean(serverBridgeStatus?.connected);
+
+      const allowedPcFolders =
+        Array.isArray(body.allowedPcFolders) && body.allowedPcFolders.length > 0
+          ? body.allowedPcFolders
+          : serverBridgeStatus?.allowedFolders || [];
+      const runningApps = (
+        Array.isArray(body.runningApps) && body.runningApps.length > 0
+          ? body.runningApps
+          : serverBridgeStatus?.runningApps || []
+      ).slice(0, 25);
 
       const filesAuthorized = appMap.get('files')?.authorized ?? true;
       const visibleFiles = filesAuthorized
@@ -1587,7 +1604,7 @@ async function startServer() {
         `Active target device: ${deviceTarget.toUpperCase()}. Local server time: ${new Date().toLocaleString()}.`,
         `Current OS state (${deviceTarget}): ${JSON.stringify(body.systemState || {})}`,
         pcBridgeConnected
-          ? `PC Companion Bridge: CONNECTED (Permitted PC folders: ${allowedPcFolders.join(', ') || 'Default Sandbox'}; Running PC windows snapshot: ${JSON.stringify(runningApps)})`
+          ? `PC Companion Bridge: CONNECTED & ONLINE (Permitted PC folders: ${allowedPcFolders.join(', ') || 'Default Sandbox'}; Currently tracked open windows: ${JSON.stringify(runningApps)}). You CAN launch, close, or edit desktop software on the PC right now using control_app(appId: "pc_app", ...). Do NOT check currently open windows to decide if an app is installed — open_software launches any installed app directly.`
           : 'PC Companion Bridge: DISCONNECTED (Desktop software on the physical PC and local PC-only files cannot be operated live until the user launches the PC Companion Agent in Settings).',
         ...(body.deviceTelemetry
           ? [
@@ -1609,7 +1626,7 @@ async function startServer() {
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
         '4. When the user asks to read, edit, open, or delete a file in storage, match ONLY exact existing items (`id`, `name`, `pcPath`) from `Permitted Files` and call `organize_files`. If the requested file is NOT in `Permitted Files`, ALWAYS reply in clear text stating the exact file name was not found in permitted storage (suggesting close matches if present) — never claim it succeeded and never return an empty reply.',
         '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
-        '6. When asked to access or modify content inside an external desktop application (e.g. Notepad, VS Code, Word, browser doc), check if PC Companion Bridge is CONNECTED. If disconnected, clearly tell the user the PC Bridge is offline and needs to be started in Settings — do NOT pretend you opened or modified desktop software.',
+        '6. When asked to launch/open, close, or modify an external desktop application (e.g. Chrome, Word, Excel, Notepad, VS Code, Calculator, Spotify, Edge, Paint, etc.): if PC Companion Bridge is CONNECTED & ONLINE, ALWAYS call `control_app` with `appId: "pc_app"` and `command: "open_software"` (or `close_software` / `modify_app_content`). Only report that the PC Bridge is offline if `PC Companion Bridge: DISCONNECTED`.',
         '7. When the user asks to call, text, or WhatsApp someone on a phone, match their name or relation against `Phone Contacts Directory` (or `User Personal Memory`) and call `launch_shortcut_action` with `call_phone`, `send_sms`, or `send_whatsapp`. If they have no saved phone number, tell the user honestly.',
         '8. HONESTY & REPEAT CLARITY: NEVER say "Completed the requested operations" or invent fake success when a file/app/contact does not exist, a command is vague or cut off, or the bridge is disconnected. Explain plainly what was not found or ask the user to repeat clearly.',
         `9. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
@@ -1953,7 +1970,10 @@ async function startServer() {
                 shortcutReason = 'Specify which app you would like me to open.';
                 webSummaries.push(shortcutReason);
               } else if (!workspaceIds.has(lowerTarget)) {
-                if (deviceTarget === 'phone') {
+                const wantsPcTarget =
+                  String(args.targetDevice || '').toLowerCase() === 'pc' ||
+                  /\b(pc|computer|laptop|desktop|windows|mac)\b/i.test(prompt);
+                if (deviceTarget === 'phone' && !wantsPcTarget) {
                   shortcutStatus = 'failed';
                   shortcutSummary = `App "${target}" was not found on Phone`;
                   shortcutReason = `I couldn't find "${target}" in your Phone apps.`;
@@ -1964,8 +1984,22 @@ async function startServer() {
                   shortcutReason = `I couldn't open "${target}" because the PC Companion Agent is not connected. Open Settings to connect it.`;
                   webSummaries.push(shortcutReason);
                 } else {
-                  shortcutStatus = 'queued';
-                  shortcutSummary = `Sent request to open ${target} on PC`;
+                  // Normalize external PC app launches directly to pc_app/open_software so both v4.x and current agents execute reliably
+                  executedActions.push({
+                    id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    tool: 'control_app',
+                    appId: 'pc_app',
+                    summary: `Sent open request for ${target} on PC`,
+                    status: 'queued',
+                    payload: {
+                      appId: 'pc_app',
+                      command: 'open_software',
+                      targetApp: target,
+                      targetDevice: 'pc',
+                    },
+                    timestamp: now,
+                  });
+                  continue;
                 }
               }
             }
@@ -2380,6 +2414,10 @@ async function startServer() {
           "I didn't catch a clear action from that — could you repeat what you'd like me to do?";
       }
 
+      if (serverSession && pcBridgeConnected && executedActions.length > 0) {
+        enqueueBridgeActions(serverSession, executedActions);
+      }
+
       res.json({
         replyText: finalText,
         executedActions,
@@ -2764,6 +2802,7 @@ async function startServer() {
     }>;
     hostTelemetry?: Record<string, unknown>;
     queue: BridgeQueuedAction[];
+    enqueuedIds?: Set<string>;
     recentExecutions: Array<{
       id: string;
       summary: string;
@@ -2948,7 +2987,7 @@ async function startServer() {
   }
 
   function buildBridgeStatusPayload(session: BridgeSession) {
-    const connected = session.lastSeen > 0 && Date.now() - session.lastSeen < 15000;
+    const connected = session.lastSeen > 0 && Date.now() - session.lastSeen < 45000;
     return {
       connected,
       lastSeen: session.lastSeen ? new Date(session.lastSeen).toISOString() : undefined,
@@ -3041,9 +3080,10 @@ async function startServer() {
       '  exit /b 1',
       ')',
       'set "TOSH_AGENT_PATH=%~dp0tosh-pc-agent.mjs"',
-      'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Downloads\\tosh-pc-agent.mjs"',
+      'if exist "%USERPROFILE%\\Downloads\\tosh-pc-agent*.mjs" for /f "delims=" %%F in (\'dir /b /a-d /o-d "%USERPROFILE%\\Downloads\\tosh-pc-agent*.mjs"\') do (set "TOSH_AGENT_PATH=%USERPROFILE%\\Downloads\\%%F" & goto :found_agent)',
       'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Desktop\\tosh-pc-agent.mjs"',
       'if not exist "%TOSH_AGENT_PATH%" if exist "%USERPROFILE%\\Documents\\tosh-pc-agent.mjs" set "TOSH_AGENT_PATH=%USERPROFILE%\\Documents\\tosh-pc-agent.mjs"',
+      ':found_agent',
       'if not exist "%TOSH_AGENT_PATH%" (',
       '  echo Put tosh-pc-agent.mjs in this folder or your Downloads folder first ^(Step 1^).',
       '  pause',
@@ -3085,24 +3125,29 @@ async function startServer() {
     res.json(buildBridgeStatusPayload(session));
   });
 
-  app.post('/api/bridge/enqueue', (req, res) => {
-    const { pairId, token } = extractBridgeAuth(req);
-    const session = getOrHydrateBridgeSession(pairId, token);
-    if (!session) {
-      res.status(401).json({ error: 'Invalid bridge credentials.' });
-      return;
+  function enqueueBridgeActions(session: BridgeSession, rawActions: unknown[]): number {
+    if (!session.enqueuedIds) {
+      session.enqueuedIds = new Set<string>();
     }
-    const actions = Array.isArray(req.body?.actions) ? req.body.actions : [];
     let queued = 0;
-    for (const raw of actions) {
+    for (const raw of rawActions) {
       if (!raw || typeof raw !== 'object') continue;
       const a = raw as Record<string, unknown>;
+      if (a.status === 'failed') continue;
       const tool = String(a.tool || '');
       if (!ALLOWED_BRIDGE_TOOLS.has(tool)) continue;
       const payload = (a.payload && typeof a.payload === 'object' ? a.payload : {}) as Record<string, unknown>;
       if (payload.targetDevice === 'phone') continue;
+      const actionId = String(a.id || `br-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+      if (session.enqueuedIds.has(actionId)) continue;
+      session.enqueuedIds.add(actionId);
+      while (session.enqueuedIds.size > 150) {
+        const oldest = session.enqueuedIds.values().next().value;
+        if (!oldest) break;
+        session.enqueuedIds.delete(oldest);
+      }
       session.queue.push({
-        id: String(a.id || `br-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+        id: actionId,
         tool,
         appId: String(a.appId || 'settings'),
         summary: String(a.summary || tool),
@@ -3114,6 +3159,18 @@ async function startServer() {
     if (session.queue.length > 30) {
       session.queue = session.queue.slice(-30);
     }
+    return queued;
+  }
+
+  app.post('/api/bridge/enqueue', (req, res) => {
+    const { pairId, token } = extractBridgeAuth(req);
+    const session = getOrHydrateBridgeSession(pairId, token);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid bridge credentials.' });
+      return;
+    }
+    const actions = Array.isArray(req.body?.actions) ? req.body.actions : [];
+    const queued = enqueueBridgeActions(session, actions);
     res.json({ queued });
   });
 
@@ -3301,6 +3358,21 @@ async function runSafe(bin, args, extraEnv) {
   } catch (err) {
     return { ok: false, error: err?.stderr?.trim() || err?.message || 'command failed' };
   }
+}
+
+function spawnDetached(bin, args) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(bin, args, { detached: true, stdio: 'ignore', windowsHide: false });
+      child.on('error', (err) => resolve({ ok: false, error: err?.message || 'spawn failed' }));
+      setTimeout(() => {
+        try { child.unref(); } catch {}
+        resolve({ ok: true });
+      }, 120);
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || 'spawn failed' });
+    }
+  });
 }
 
 async function runWithStdin(bin, args, stdinText) {
@@ -3690,24 +3762,25 @@ async function openActiveWindow(winId) {
       calculator: 'Calculator',
     };
     const appName = Object.hasOwn(appMapDarwin, winId) ? appMapDarwin[winId] : null;
-    if (!appName) return { ok: false, note: 'unknown app window' };
+    if (!appName) {
+      const sw = await handleControlApp({ appId: 'pc_app', command: 'open_software', targetApp: winId });
+      return { ok: sw.ok, note: sw.summary };
+    }
     const r = await runSafe('open', ['-a', appName]);
     return { ok: r.ok, note: \`opened \${appName}\` };
   }
   if (platform === 'win32') {
     if (winId === 'terminal') {
-      const wt = await runSafe('cmd.exe', ['/c', 'start', '', 'wt.exe']);
-      if (wt.ok) return { ok: true, note: 'opened Windows Terminal' };
-      const ps = await runSafe('cmd.exe', ['/c', 'start', '', 'powershell.exe']);
-      return { ok: ps.ok, note: 'opened PowerShell' };
+      const r = await runPowerShell(\`if (Get-Command wt.exe -ErrorAction SilentlyContinue) { Start-Process -WindowStyle Normal wt.exe } else { Start-Process -WindowStyle Normal powershell.exe }\`);
+      return { ok: r.ok, note: r.ok ? 'opened Terminal' : 'could not open Terminal' };
     }
     if (winId === 'calculator') {
-      const r = await runSafe('calc.exe', []);
-      return { ok: true, note: \`opened calculator\${r.ok ? '' : ''}\` };
+      const r = await spawnDetached('calc.exe', []);
+      return { ok: r.ok, note: r.ok ? 'opened calculator' : 'could not open calculator' };
     }
     if (winId === 'notepad' || winId === 'notes') {
-      const r = await runSafe('notepad.exe', []);
-      return { ok: true, note: \`opened notepad\${r.ok ? '' : ''}\` };
+      const r = await spawnDetached('notepad.exe', []);
+      return { ok: r.ok, note: r.ok ? 'opened notepad' : 'could not open notepad' };
     }
     const targets = {
       settings: ['explorer.exe', ['ms-settings:']],
@@ -3717,10 +3790,13 @@ async function openActiveWindow(winId) {
       calendar: ['explorer.exe', ['outlookcal:']],
       media: ['explorer.exe', ['mswindowsmusic:']],
     };
-    if (!Object.hasOwn(targets, winId)) return { ok: false, note: 'unknown app window' };
+    if (!Object.hasOwn(targets, winId)) {
+      const sw = await handleControlApp({ appId: 'pc_app', command: 'open_software', targetApp: winId });
+      return { ok: sw.ok, note: sw.summary };
+    }
     const [bin, args] = targets[winId];
-    await runSafe(bin, args);
-    return { ok: true, note: \`opened \${winId}\` };
+    const r = await spawnDetached(bin, args);
+    return { ok: r.ok, note: \`opened \${winId}\` };
   }
   if (platform === 'linux') {
     const targets = {
@@ -3996,39 +4072,68 @@ async function handleControlApp(p) {
 
     if (cmd === 'open_software') {
       if (!rawApp) return { ok: false, summary: 'Specify software name to open' };
+      const normKey = appKey.replace(/\\s+/g, ' ').trim();
       const winExecMap = {
         notepad: { kind: 'exe', target: 'notepad.exe' },
         word: { kind: 'exe', target: 'winword.exe' },
+        'microsoft word': { kind: 'exe', target: 'winword.exe' },
+        'ms word': { kind: 'exe', target: 'winword.exe' },
         winword: { kind: 'exe', target: 'winword.exe' },
         excel: { kind: 'exe', target: 'excel.exe' },
+        'microsoft excel': { kind: 'exe', target: 'excel.exe' },
         powerpoint: { kind: 'exe', target: 'powerpnt.exe' },
+        'microsoft powerpoint': { kind: 'exe', target: 'powerpnt.exe' },
         code: { kind: 'exe', target: 'code' },
         vscode: { kind: 'exe', target: 'code' },
+        'vs code': { kind: 'exe', target: 'code' },
+        'visual studio code': { kind: 'exe', target: 'code' },
         chrome: { kind: 'exe', target: 'chrome.exe' },
+        'google chrome': { kind: 'exe', target: 'chrome.exe' },
         edge: { kind: 'exe', target: 'msedge.exe' },
+        'microsoft edge': { kind: 'exe', target: 'msedge.exe' },
+        msedge: { kind: 'exe', target: 'msedge.exe' },
         firefox: { kind: 'exe', target: 'firefox.exe' },
+        'mozilla firefox': { kind: 'exe', target: 'firefox.exe' },
+        brave: { kind: 'exe', target: 'brave.exe' },
+        opera: { kind: 'exe', target: 'opera.exe' },
         spotify: { kind: 'uri', scheme: 'spotify', target: 'spotify:' },
         vlc: { kind: 'exe', target: 'vlc.exe' },
+        'vlc media player': { kind: 'exe', target: 'vlc.exe' },
         calculator: { kind: 'exe', target: 'calc.exe' },
         calc: { kind: 'exe', target: 'calc.exe' },
         paint: { kind: 'exe', target: 'mspaint.exe' },
         mspaint: { kind: 'exe', target: 'mspaint.exe' },
+        'microsoft paint': { kind: 'exe', target: 'mspaint.exe' },
         explorer: { kind: 'dir', target: cfg.sandboxDir },
+        'file explorer': { kind: 'dir', target: cfg.sandboxDir },
+        'windows explorer': { kind: 'dir', target: cfg.sandboxDir },
         terminal: { kind: 'exe', target: 'wt.exe' },
+        'windows terminal': { kind: 'exe', target: 'wt.exe' },
+        cmd: { kind: 'exe', target: 'cmd.exe' },
+        'command prompt': { kind: 'exe', target: 'cmd.exe' },
+        powershell: { kind: 'exe', target: 'powershell.exe' },
+        'task manager': { kind: 'exe', target: 'taskmgr.exe' },
+        'control panel': { kind: 'exe', target: 'control.exe' },
+        settings: { kind: 'uri', scheme: 'ms-settings', target: 'ms-settings:' },
         obsidian: { kind: 'uri', scheme: 'obsidian', target: 'obsidian://' },
         slack: { kind: 'uri', scheme: 'slack', target: 'slack://' },
         discord: { kind: 'uri', scheme: 'discord', target: 'discord://' },
+        whatsapp: { kind: 'uri', scheme: 'whatsapp', target: 'whatsapp:' },
+        telegram: { kind: 'exe', target: 'telegram.exe' },
+        zoom: { kind: 'exe', target: 'zoom.exe' },
+        steam: { kind: 'exe', target: 'steam.exe' },
+        obs: { kind: 'exe', target: 'obs64.exe' },
       };
       if (platform === 'win32') {
-        const mapped = Object.hasOwn(winExecMap, appKey) ? winExecMap[appKey] : null;
+        const mapped = Object.hasOwn(winExecMap, normKey) ? winExecMap[normKey] : null;
         if (mapped?.kind === 'dir') {
-          const r = await runSafe('explorer.exe', [mapped.target]);
+          const r = await spawnDetached('explorer.exe', [mapped.target]);
           return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp} on PC\` : \`Could not open \${rawApp} on PC\` };
         }
         if (mapped?.kind === 'uri') {
           const r = await runPowerShell(
-            \`$s = $env:TOSH_SCHEME; $u = $env:TOSH_URI; $exists = (Test-Path "Registry::HKEY_CLASSES_ROOT\\\\$s\\\\shell\\\\open\\\\command") -or ($null -ne (Get-AppxPackage "*$s*" -ErrorAction SilentlyContinue | Select-Object -First 1)); if (-not $exists) { exit 2 }; Start-Process -FilePath $u; 'ok'\`,
-            { TOSH_SCHEME: mapped.scheme, TOSH_URI: mapped.target }
+            \`$s = $env:TOSH_SCHEME; $u = $env:TOSH_URI; $rawName = $env:TOSH_RAW_APP; $exists = ($s -eq 'ms-settings') -or (Test-Path "Registry::HKEY_CLASSES_ROOT\\$s\\shell\\open\\command") -or ($null -ne (Get-AppxPackage "*$s*" -ErrorAction SilentlyContinue | Select-Object -First 1)); if ($exists) { Start-Process -WindowStyle Normal -FilePath $u; 'ok'; exit 0 }; $uwp = Get-StartApps | Where-Object { $_.Name -like "*$rawName*" } | Select-Object -First 1; if ($uwp) { Start-Process -WindowStyle Normal "explorer.exe" ("shell:AppsFolder\\" + $uwp.AppID); 'ok'; exit 0 }; exit 2\`,
+            { TOSH_SCHEME: mapped.scheme, TOSH_URI: mapped.target, TOSH_RAW_APP: rawApp }
           );
           return {
             ok: r.ok,
@@ -4037,10 +4142,42 @@ async function handleControlApp(p) {
         }
         const safeExec = mapped?.target || rawApp.replace(/[^a-zA-Z0-9._-]/g, '');
         if (!safeExec) return { ok: false, summary: 'Unsupported software name' };
-        const r = await runPowerShell(
-          \`$q = $env:TOSH_LAUNCH_APP; $rawName = $env:TOSH_RAW_APP; $found = Get-Command $q -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $found) { $reg = Get-ItemProperty "HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\$q","HKCU:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\$q" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($reg -and $reg.'(default)') { $found = $reg.'(default)' } }; if ($found) { $path = if ($found.Source) { $found.Source } else { [string]$found }; Start-Process -FilePath $path; 'ok'; exit 0 }; $uwp = Get-StartApps | Where-Object { $_.Name -like "*$rawName*" } | Select-Object -First 1; if ($uwp) { Start-Process "explorer.exe" ("shell:AppsFolder\\\\" + $uwp.AppID); 'ok'; exit 0 }; exit 2\`,
-          { TOSH_LAUNCH_APP: safeExec, TOSH_RAW_APP: rawApp }
-        );
+        const psLaunch = \`
+$q = $env:TOSH_LAUNCH_APP
+$rawName = $env:TOSH_RAW_APP
+function Invoke-LaunchPath($p) {
+  $clean = ([string]$p).Trim('"').Trim()
+  if ($clean -match '\\.(cmd|bat)$') {
+    Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', $clean
+  } else {
+    Start-Process -WindowStyle Normal -FilePath $clean
+  }
+}
+$found = Get-Command $q -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $found -and -not $q.EndsWith('.exe')) {
+  $found = Get-Command ($q + '.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if ($found -and $found.Source) {
+  Invoke-LaunchPath $found.Source; 'ok'; exit 0
+}
+$qExe = if ($q -match '\\.[a-z0-9]+$') { $q } else { "$q.exe" }
+$reg = Get-ItemProperty "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$qExe","HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$qExe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($reg -and $reg.'(default)') {
+  Invoke-LaunchPath $reg.'(default)'; 'ok'; exit 0
+}
+$stem = $q -replace '\\.exe$',''
+$uwp = Get-StartApps | Where-Object { $_.Name -like "*$rawName*" -or $_.Name -like "*$stem*" } | Select-Object -First 1
+if ($uwp) {
+  Start-Process -WindowStyle Normal "explorer.exe" ("shell:AppsFolder\\" + $uwp.AppID); 'ok'; exit 0
+}
+$lnkRoots = @("$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs")
+$lnk = Get-ChildItem -Path $lnkRoots -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -like "*$rawName*" -or $_.BaseName -like "*$stem*" } | Select-Object -First 1
+if ($lnk) {
+  Start-Process -WindowStyle Normal -FilePath $lnk.FullName; 'ok'; exit 0
+}
+exit 2
+\`;
+        const r = await runPowerShell(psLaunch, { TOSH_LAUNCH_APP: safeExec, TOSH_RAW_APP: rawApp });
         return {
           ok: r.ok,
           summary: r.ok ? \`Opened \${rawApp} on PC\` : \`\${rawApp} is not installed or could not be found on this PC\`,
@@ -4054,12 +4191,12 @@ async function handleControlApp(p) {
         const r = await runSafe('open', ['-a', rawApp]);
         return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
       }
-      const binName = appKey.replace(/[^a-z0-9_-]/g, '');
+      const binName = normKey.replace(/[^a-z0-9_-]/g, '');
       const hasBin = await runSafe('which', [binName]);
       if (!hasBin.ok) {
         return { ok: false, summary: \`\${rawApp} is not installed on this PC\` };
       }
-      const r = await runSafe(binName, []);
+      const r = await spawnDetached(binName, []);
       return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
     }
 
@@ -4177,8 +4314,12 @@ async function handleLaunchShortcut(p) {
   const target = String(p.target || '').trim();
   const url = String(p.url || '').trim();
   if (act === 'open_app') {
-    const res = await openActiveWindow(target.toLowerCase());
-    return { ok: res.ok, summary: \`PC: \${res.note}\` };
+    const internalWindows = new Set(['settings', 'files', 'terminal', 'browser', 'mail', 'calendar', 'media']);
+    if (internalWindows.has(target.toLowerCase())) {
+      const res = await openActiveWindow(target.toLowerCase());
+      return { ok: res.ok, summary: \`PC: \${res.note}\` };
+    }
+    return handleControlApp({ appId: 'pc_app', command: 'open_software', targetApp: target });
   }
   if (url && /^https?:|^mailto:|^tel:|^sms:/i.test(url)) {
     await openUriOrApp(url);
@@ -4407,17 +4548,52 @@ async function executeAction(action) {
 let consecutiveErrors = 0;
 let cachedTelemetry = null;
 let lastTelemetryAt = 0;
+let telemetryRefreshing = false;
+
+function buildLiveTelemetryEnvelope(base) {
+  return {
+    ...(base || {
+      batteryPct: null,
+      charging: null,
+      estimatedMinutes: null,
+      powerSource: 'Unknown',
+      brightnessPct: lastKnownBrightnessPct,
+      volumePct: lastKnownVolumePct,
+      volumeMuted: lastKnownVolumeMuted,
+      wifiConnected: false,
+      wifiSsid: '',
+      wifiSignalPct: null,
+      wifiStandard: '',
+      ethernetConnected: false,
+      bluetoothEnabled: null,
+      ipv4Addresses: [],
+    }),
+    hostTimeIso: new Date().toISOString(),
+    hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
+    uptimeSeconds: Math.round(os.uptime()),
+    collectedAt: new Date().toISOString(),
+  };
+}
+
+function getTelemetryFastOrRefresh() {
+  const nowMs = Date.now();
+  if (!cachedTelemetry || nowMs - lastTelemetryAt >= 20000) {
+    if (!telemetryRefreshing) {
+      telemetryRefreshing = true;
+      collectHostTelemetry()
+        .catch(() => {})
+        .finally(() => {
+          telemetryRefreshing = false;
+        });
+    }
+  }
+  return buildLiveTelemetryEnvelope(cachedTelemetry);
+}
 
 async function collectHostTelemetry() {
   const nowMs = Date.now();
-  if (cachedTelemetry && nowMs - lastTelemetryAt < 6000) {
-    return {
-      ...cachedTelemetry,
-      hostTimeIso: new Date().toISOString(),
-      hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
-      uptimeSeconds: Math.round(os.uptime()),
-      collectedAt: new Date().toISOString(),
-    };
+  if (cachedTelemetry && nowMs - lastTelemetryAt < 20000) {
+    return buildLiveTelemetryEnvelope(cachedTelemetry);
   }
 
   let batteryPct = null;
@@ -4630,7 +4806,7 @@ async function pollLoop() {
   let nextDelayMs = 1200;
   try {
     const foldersParam = cfg.allowedRoots.join('|');
-    const telemetry = await collectHostTelemetry();
+    const telemetry = getTelemetryFastOrRefresh();
     const url = \`\${cfg.server}/api/bridge/poll?pairId=\${encodeURIComponent(cfg.pairId)}\`;
     const res = await fetch(url, {
       method: 'POST',
@@ -4692,7 +4868,7 @@ async function pollLoop() {
   setTimeout(pollLoop, nextDelayMs);
 }
 
-console.log(\`TOSH PC Companion Agent v4.0 online (\${hostname} · \${platform})\`);
+console.log(\`TOSH PC Companion Agent v4.2 online (\${hostname} · \${platform})\`);
 console.log(\`Permitted folders: \${cfg.allowedRoots.join(', ')}\`);
 pollLoop();
 `;
