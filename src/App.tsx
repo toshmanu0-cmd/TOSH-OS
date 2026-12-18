@@ -7,6 +7,7 @@ import {
   PhoneBridgeConfig,
 } from './components/DeviceBridgeCard';
 import { FileOrganizer, LocalFileHandleEntry } from './components/FileOrganizer';
+import { LiveTalkModal } from './components/LiveTalkModal';
 import { OverviewWorkspace } from './components/OverviewWorkspace';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { ScreenVisionPanel } from './components/ScreenVisionPanel';
@@ -171,6 +172,8 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [liveTalkOpen, setLiveTalkOpen] = useState(false);
+  const [liveHandsFree, setLiveHandsFree] = useState(true);
   const [lastSpokenText, setLastSpokenText] = useState('');
   const [amplitude, setAmplitude] = useState(0);
   const [attachedScreenFrame, setAttachedScreenFrame] = useState<string | null>(null);
@@ -203,6 +206,9 @@ export default function App() {
   const localFileHandlesRef = useRef<Map<string, LocalFileHandleEntry>>(new Map());
   const localRootHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
   const seenBridgeExecIdsRef = useRef<Set<string>>(new Set());
+  const filesRef = useRef<VirtualFile[]>(files);
+  filesRef.current = files;
+  const wasSpeakingForLiveRef = useRef(false);
 
   const activeSettings = settingsByDevice[deviceTarget];
   const filesAuthorized = apps.find((a) => a.id === 'files')?.authorized ?? true;
@@ -648,8 +654,77 @@ export default function App() {
               },
               ...prev,
             ]);
-          } else if (actionType === 'delete' && typeof p.deleteFileId === 'string') {
-            setFiles((prev) => prev.filter((f) => f.id !== p.deleteFileId));
+          } else if (actionType === 'delete') {
+            const targetId = typeof p.deleteFileId === 'string' ? p.deleteFileId : typeof p.fileId === 'string' ? p.fileId : '';
+            const targetName = typeof p.fileName === 'string' ? p.fileName.toLowerCase() : '';
+            const targetPcPath = typeof p.pcPath === 'string' ? p.pcPath : '';
+            const matched = filesRef.current.find(
+              (f) =>
+                (targetId && f.id === targetId) ||
+                (targetPcPath && f.pcPath === targetPcPath) ||
+                (targetName && f.name.toLowerCase() === targetName)
+            );
+            if (matched) {
+              const handleEntry = localFileHandlesRef.current.get(matched.id);
+              if (handleEntry) {
+                void handleEntry.dirHandle
+                  .removeEntry(handleEntry.fileHandle.name)
+                  .then(() => {
+                    localFileHandlesRef.current.delete(matched.id);
+                  })
+                  .catch(() => {});
+              }
+              setFiles((prev) => prev.filter((f) => f.id !== matched.id));
+            } else if (targetId) {
+              setFiles((prev) => prev.filter((f) => f.id !== targetId));
+            }
+          } else if (actionType === 'update_file') {
+            const targetId = typeof p.fileId === 'string' ? p.fileId : '';
+            const targetName = typeof p.fileName === 'string' ? p.fileName.toLowerCase() : '';
+            const targetPcPath = typeof p.pcPath === 'string' ? p.pcPath : '';
+            const matched = filesRef.current.find(
+              (f) =>
+                (targetId && f.id === targetId) ||
+                (targetPcPath && f.pcPath === targetPcPath) ||
+                (targetName && f.name.toLowerCase() === targetName)
+            );
+            if (matched) {
+              const incomingText = typeof p.content === 'string' ? p.content : '';
+              const findText = typeof p.findText === 'string' ? p.findText : '';
+              const appendMode = Boolean(p.append);
+              const existing = matched.content ?? matched.previewText ?? '';
+              const nextContent = findText
+                ? existing.split(findText).join(incomingText)
+                : appendMode
+                ? `${existing}${existing.endsWith('\n') || !existing ? '' : '\n'}${incomingText}`
+                : incomingText;
+
+              const handleEntry = localFileHandlesRef.current.get(matched.id);
+              if (handleEntry) {
+                void (async () => {
+                  try {
+                    const writable = await handleEntry.fileHandle.createWritable();
+                    await writable.write(nextContent);
+                    await writable.close();
+                  } catch {
+                    // Ignore write errors
+                  }
+                })();
+              }
+              setFiles((prev) =>
+                prev.map((f) =>
+                  f.id === matched.id
+                    ? {
+                        ...f,
+                        content: nextContent,
+                        previewText: nextContent.slice(0, 1200) || '(Empty file)',
+                        sizeBytes: nextContent.length,
+                        modifiedAt: nowStamp,
+                      }
+                    : f
+                )
+              );
+            }
           }
           updateSettings({ activeWindow: 'files' });
         } else if (act.tool === 'manage_timer_alarm') {
@@ -781,7 +856,7 @@ export default function App() {
           const target = String(p.target || '').toLowerCase();
           if (actType === 'open_app') {
             if (
-              ['terminal', 'files', 'calendar', 'notes', 'mail', 'media', 'settings', 'browser', 'vision'].includes(
+              ['terminal', 'files', 'calendar', 'notes', 'mail', 'media', 'settings', 'browser', 'vision', 'pc_app'].includes(
                 target
               )
             ) {
@@ -807,6 +882,32 @@ export default function App() {
                 },
                 ...prev,
               ]);
+            } else if (cmd === 'edit_draft') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setEmails((prev) => {
+                const targetIdx = prev.findIndex(
+                  (m) => m.id === p.taskId || (m.status === 'draft' && (!qSub || m.subject.toLowerCase().includes(qSub)))
+                );
+                if (targetIdx < 0) return prev;
+                return prev.map((m, idx) =>
+                  idx === targetIdx
+                    ? {
+                        ...m,
+                        to: typeof p.to === 'string' && p.to ? p.to : m.to,
+                        subject: typeof p.subject === 'string' && p.subject ? p.subject : m.subject,
+                        preview: typeof p.body === 'string' && p.body ? p.body : m.preview,
+                        timestamp: nowTimeStr(),
+                      }
+                    : m
+                );
+              });
+            } else if (cmd === 'delete_email') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setEmails((prev) =>
+                prev.filter(
+                  (m) => m.id !== p.taskId && (!qSub || !m.subject.toLowerCase().includes(qSub))
+                )
+              );
             } else if (cmd === 'mark_all_read') {
               setEmails((prev) => prev.map((m) => ({ ...m, unread: false })));
             }
@@ -823,6 +924,25 @@ export default function App() {
                 },
                 ...prev,
               ]);
+            } else if (cmd === 'update_event') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setEvents((prev) =>
+                prev.map((ev) =>
+                  ev.id === p.taskId || (qSub && ev.title.toLowerCase().includes(qSub))
+                    ? {
+                        ...ev,
+                        title: typeof p.body === 'string' && p.body ? p.body : ev.title,
+                        time: typeof p.time === 'string' && p.time ? p.time : ev.time,
+                        location: typeof p.location === 'string' && p.location ? p.location : ev.location,
+                      }
+                    : ev
+                )
+              );
+            } else if (cmd === 'delete_event') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setEvents((prev) =>
+                prev.filter((ev) => ev.id !== p.taskId && (!qSub || !ev.title.toLowerCase().includes(qSub)))
+              );
             } else if (cmd === 'add_task') {
               setTasks((prev) => [
                 {
@@ -837,8 +957,55 @@ export default function App() {
               setTasks((prev) =>
                 prev.map((t) => (t.id === p.taskId ? { ...t, done: true } : t))
               );
+            } else if (cmd === 'update_task') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setTasks((prev) =>
+                prev.map((t) =>
+                  t.id === p.taskId || (qSub && t.title.toLowerCase().includes(qSub))
+                    ? { ...t, title: typeof p.body === 'string' && p.body ? p.body : t.title }
+                    : t
+                )
+              );
+            } else if (cmd === 'delete_task') {
+              const qSub = String(p.subject || '').toLowerCase();
+              setTasks((prev) =>
+                prev.filter((t) => t.id !== p.taskId && (!qSub || !t.title.toLowerCase().includes(qSub)))
+              );
             }
             updateSettings({ activeWindow: 'calendar' });
+          } else if (appId === 'notes') {
+            const title = String(p.subject || 'Quick Note');
+            const body = String(p.body || '');
+            if (cmd === 'create_note') {
+              setNotes((prev) => [
+                { id: `n-${Date.now()}`, title, content: body, updatedAt: nowTimeStr() },
+                ...prev,
+              ]);
+            } else if (cmd === 'update_note') {
+              const qTitle = title.toLowerCase();
+              setNotes((prev) =>
+                prev.map((n) =>
+                  n.id === p.taskId || n.title.toLowerCase().includes(qTitle)
+                    ? { ...n, content: body || n.content, updatedAt: nowTimeStr() }
+                    : n
+                )
+              );
+            } else if (cmd === 'append_note') {
+              const qTitle = title.toLowerCase();
+              setNotes((prev) =>
+                prev.map((n) =>
+                  n.id === p.taskId || n.title.toLowerCase().includes(qTitle)
+                    ? { ...n, content: `${n.content}\n• ${body}`.trim(), updatedAt: nowTimeStr() }
+                    : n
+                )
+              );
+            } else if (cmd === 'delete_note') {
+              const qTitle = title.toLowerCase();
+              setNotes((prev) =>
+                prev.filter((n) => n.id !== p.taskId && !n.title.toLowerCase().includes(qTitle))
+              );
+            }
+            updateSettings({ activeWindow: 'notes' });
           } else if (appId === 'media') {
             if (cmd === 'play') setIsMediaPlaying(true);
             else if (cmd === 'pause') setIsMediaPlaying(false);
@@ -865,6 +1032,8 @@ export default function App() {
               ...(pairing ? [`[queued to PC agent] ${shellCmd}`] : [`host: virtual · target: ${deviceTarget} · modules: ${apps.filter((a) => a.authorized).length}/${apps.length} authorized`]),
             ]);
             updateSettings({ activeWindow: 'terminal' });
+          } else if (appId === 'pc_app') {
+            updateSettings({ activeWindow: 'pc_app' });
           }
         }
       }
@@ -1354,6 +1523,48 @@ export default function App() {
     : isSpeaking
     ? 'speaking'
     : 'standby';
+
+  // ChatGPT Live Talk hands-free auto-listen loop after TOSH finishes speaking
+  useEffect(() => {
+    const prevSpeaking = wasSpeakingForLiveRef.current;
+    wasSpeakingForLiveRef.current = isSpeaking;
+
+    if (
+      prevSpeaking &&
+      !isSpeaking &&
+      liveTalkOpen &&
+      liveHandsFree &&
+      !activeSettings.voiceMuted &&
+      !isListening &&
+      !isProcessing
+    ) {
+      const timer = window.setTimeout(() => {
+        void toggleVoiceCapture();
+      }, 450);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    activeSettings.voiceMuted,
+    isListening,
+    isProcessing,
+    isSpeaking,
+    liveHandsFree,
+    liveTalkOpen,
+    toggleVoiceCapture,
+  ]);
+
+  const handleOpenLiveTalk = useCallback(() => {
+    setLiveTalkOpen(true);
+    if (!isListening && !isProcessing && !isSpeaking) {
+      void toggleVoiceCapture();
+    }
+  }, [isListening, isProcessing, isSpeaking, toggleVoiceCapture]);
+
+  const handleCloseLiveTalk = useCallback(() => {
+    setLiveTalkOpen(false);
+    stopVoiceCapture();
+    stopSpeaking();
+  }, [stopSpeaking, stopVoiceCapture]);
 
   const handleGeneratePairing = useCallback(async () => {
     const res = await fetch('/api/bridge/pair', {
@@ -1937,6 +2148,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         isListening={isListening}
         onToggleVoice={toggleVoiceCapture}
+        onOpenLiveTalk={handleOpenLiveTalk}
       />
 
       <main className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
@@ -2046,6 +2258,7 @@ export default function App() {
                   );
                 }}
                 onDeleteFile={(fileId) => {
+                  const target = files.find((f) => f.id === fileId);
                   const handleEntry = localFileHandlesRef.current.get(fileId);
                   if (handleEntry) {
                     void handleEntry.dirHandle
@@ -2055,7 +2268,62 @@ export default function App() {
                       })
                       .catch(() => {});
                   }
+                  if (target?.source === 'pc' && pairing && filesAuthorized) {
+                    void enqueuePcBridgeAction({
+                      tool: 'organize_files',
+                      appId: 'files',
+                      summary: `Delete ${target.name} from PC storage`,
+                      payload: {
+                        action: 'delete',
+                        deleteFileId: target.id,
+                        fileName: target.name,
+                        pcPath: target.pcPath,
+                        targetDevice: 'pc',
+                      },
+                    });
+                  }
                   setFiles((prev) => prev.filter((f) => f.id !== fileId));
+                }}
+                onUpdateFile={async (file, newContent) => {
+                  const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+                  const handleEntry = localFileHandlesRef.current.get(file.id);
+                  if (handleEntry) {
+                    try {
+                      const writable = await handleEntry.fileHandle.createWritable();
+                      await writable.write(newContent);
+                      await writable.close();
+                    } catch {
+                      // Ignore write permission errors
+                    }
+                  }
+                  if (file.source === 'pc' && pairing && filesAuthorized) {
+                    await enqueuePcBridgeAction({
+                      tool: 'organize_files',
+                      appId: 'files',
+                      summary: `Edit ${file.name} on PC`,
+                      payload: {
+                        action: 'update_file',
+                        fileId: file.id,
+                        fileName: file.name,
+                        pcPath: file.pcPath,
+                        content: newContent,
+                        targetDevice: 'pc',
+                      },
+                    });
+                  }
+                  setFiles((prev) =>
+                    prev.map((f) =>
+                      f.id === file.id
+                        ? {
+                            ...f,
+                            content: newContent,
+                            previewText: newContent.slice(0, 1200) || '(Empty file)',
+                            sizeBytes: newContent.length,
+                            modifiedAt: nowStamp,
+                          }
+                        : f
+                    )
+                  );
                 }}
                 onImportLocalFiles={(imported, handles, rootDir) => {
                   if (rootDir) localRootHandleRef.current = rootDir;
@@ -2069,6 +2337,15 @@ export default function App() {
                   }
                 }}
                 pcBridgeConnected={Boolean(bridgeStatus?.connected)}
+                storageInfo={bridgeStatus?.storageInfo}
+                onCheckPcStorage={() => {
+                  void enqueuePcBridgeAction({
+                    tool: 'organize_files',
+                    appId: 'files',
+                    summary: 'Inspect PC disk storage usage',
+                    payload: { action: 'storage_info', targetDevice: 'pc' },
+                  });
+                }}
                 onSyncPcFiles={() => {
                   void enqueuePcBridgeAction({
                     tool: 'organize_files',
@@ -2151,14 +2428,33 @@ export default function App() {
                 onMarkAllEmailsRead={() =>
                   setEmails((prev) => prev.map((m) => ({ ...m, unread: false })))
                 }
+                onDeleteEmail={(emailId) =>
+                  setEmails((prev) => prev.filter((m) => m.id !== emailId))
+                }
                 events={events}
+                onDeleteEvent={(eventId) =>
+                  setEvents((prev) => prev.filter((ev) => ev.id !== eventId))
+                }
                 tasks={tasks}
                 onToggleTask={(taskId) =>
                   setTasks((prev) =>
                     prev.map((t) => (t.id === taskId ? { ...t, done: !t.done } : t))
                   )
                 }
+                onDeleteTask={(taskId) =>
+                  setTasks((prev) => prev.filter((t) => t.id !== taskId))
+                }
                 notes={notes}
+                onEditNote={(noteId, title, content) =>
+                  setNotes((prev) =>
+                    prev.map((n) =>
+                      n.id === noteId ? { ...n, title, content, updatedAt: nowTimeStr() } : n
+                    )
+                  )
+                }
+                onDeleteNote={(noteId) =>
+                  setNotes((prev) => prev.filter((n) => n.id !== noteId))
+                }
                 mediaTracks={mediaTracks}
                 activeTrackIndex={activeTrackIndex}
                 isMediaPlaying={isMediaPlaying}
@@ -2169,6 +2465,32 @@ export default function App() {
                 }}
                 terminalLines={terminalLines}
                 onRunTerminalCmd={runTerminalCommand}
+                pcBridgeConnected={Boolean(bridgeStatus?.connected)}
+                runningApps={bridgeStatus?.runningApps}
+                onRefreshRunningApps={() => {
+                  void enqueuePcBridgeAction({
+                    tool: 'control_app',
+                    appId: 'pc_app',
+                    summary: 'List open PC desktop software',
+                    payload: { appId: 'pc_app', command: 'list_running_apps', targetDevice: 'pc' },
+                  });
+                }}
+                onControlPcSoftware={async ({ command, targetApp, body, contentMode, saveChanges }) => {
+                  await enqueuePcBridgeAction({
+                    tool: 'control_app',
+                    appId: 'pc_app',
+                    summary: `${command} (${targetApp})`,
+                    payload: {
+                      appId: 'pc_app',
+                      command,
+                      targetApp,
+                      body,
+                      contentMode,
+                      saveChanges,
+                      targetDevice: 'pc',
+                    },
+                  });
+                }}
                 onAiAssistEmail={handleAiAssistEmail}
                 onAiSummarizeInbox={handleAiSummarizeInbox}
                 onAiAssistNotes={handleAiAssistNotes}
@@ -2205,6 +2527,7 @@ export default function App() {
               onSubmitCommand={(text) => void sendCommand(text)}
               isListening={isListening}
               onToggleVoice={toggleVoiceCapture}
+              onOpenLiveTalk={handleOpenLiveTalk}
               attachedScreenFrame={attachedScreenFrame}
               onAttachScreenFrame={() => {
                 const frame = captureDeviceViewportFrame();
@@ -2220,6 +2543,7 @@ export default function App() {
       </main>
 
       <ToshVoiceHud
+        hidden={liveTalkOpen}
         coreState={coreState}
         amplitude={amplitude}
         liveTranscript={inputValue}
@@ -2228,6 +2552,27 @@ export default function App() {
         onStopListening={stopVoiceCapture}
         onStopSpeaking={stopSpeaking}
         onStartVoice={() => void toggleVoiceCapture()}
+      />
+
+      <LiveTalkModal
+        open={liveTalkOpen}
+        coreState={coreState}
+        amplitude={amplitude}
+        liveTranscript={inputValue}
+        latestTurn={turns.length > 0 ? turns[turns.length - 1] : null}
+        handsFreeLoop={liveHandsFree}
+        onToggleHandsFreeLoop={() => setLiveHandsFree((prev) => !prev)}
+        voiceMuted={activeSettings.voiceMuted}
+        onToggleMute={() => updateSettings({ voiceMuted: !activeSettings.voiceMuted })}
+        onStartListening={() => void toggleVoiceCapture()}
+        onStopListening={stopVoiceCapture}
+        onStopSpeaking={stopSpeaking}
+        onAttachScreen={() => {
+          const frame = captureDeviceViewportFrame();
+          if (frame) setAttachedScreenFrame(frame);
+        }}
+        hasScreenAttached={Boolean(attachedScreenFrame)}
+        onClose={handleCloseLiveTalk}
       />
     </div>
   );

@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef } from 'react';
 import {
+  AudioLines,
   Camera,
   Check,
   ExternalLink,
@@ -44,6 +45,7 @@ interface ToshConsoleProps {
   onSubmitCommand: (text?: string) => void;
   isListening: boolean;
   onToggleVoice: () => void;
+  onOpenLiveTalk: () => void;
   attachedScreenFrame: string | null;
   onAttachScreenFrame: () => void;
   onClearScreenFrame: () => void;
@@ -82,6 +84,7 @@ export function ToshConsole({
   onSubmitCommand,
   isListening,
   onToggleVoice,
+  onOpenLiveTalk,
   attachedScreenFrame,
   onAttachScreenFrame,
   onClearScreenFrame,
@@ -119,15 +122,27 @@ export function ToshConsole({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleMute}
-          aria-label={voiceMuted ? 'Unmute TOSH voice output' : 'Mute TOSH voice output'}
-          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          {voiceMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-          <span>{voiceMuted ? 'Muted' : 'Voice On'}</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenLiveTalk}
+            title="Open full-screen TOSH Live Talk popup"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/20 dark:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <AudioLines className="h-3.5 w-3.5" />
+            <span>Live</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMute}
+            aria-label={voiceMuted ? 'Unmute TOSH voice output' : 'Mute TOSH voice output'}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {voiceMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+            <span>{voiceMuted ? 'Muted' : 'Voice On'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Live Speaking Indicator Banner with Rotating Proteus Icon */}

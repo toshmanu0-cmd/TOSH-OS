@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
+  Check,
   CheckSquare,
+  Edit3,
   ExternalLink,
   FileText,
   Folder,
@@ -13,8 +15,9 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
-import { FileFolder, VirtualFile } from '../types/tosh';
+import { FileFolder, PcStorageInfo, VirtualFile } from '../types/tosh';
 import { inferFileCategory, isReadableTextFile } from '../utils/assistantHelpers';
 
 export interface LocalFileHandleEntry {
@@ -30,12 +33,15 @@ interface FileOrganizerProps {
   onCreateFile: (name: string, folder: FileFolder, previewText: string) => void;
   onMoveFile: (fileId: string, folder: FileFolder) => void;
   onDeleteFile: (fileId: string) => void;
+  onUpdateFile?: (file: VirtualFile, newContent: string) => Promise<void> | void;
   onImportLocalFiles: (
     imported: VirtualFile[],
     handles?: LocalFileHandleEntry[],
     rootDirHandle?: FileSystemDirectoryHandle
   ) => void;
   onSyncPcFiles?: () => void;
+  onCheckPcStorage?: () => void;
+  storageInfo?: PcStorageInfo;
   onOpenPcFile?: (file: VirtualFile) => void;
   onAskToshAboutFile?: (file: VirtualFile) => void;
   onExtractTasksFromFile?: (file: VirtualFile) => Promise<void>;
@@ -49,7 +55,8 @@ const FOLDERS: Array<FileFolder | 'All'> = ['All', 'Downloads', 'Desktop', 'Docu
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function mapDirNameToFolder(dirName: string): FileFolder {
@@ -72,8 +79,11 @@ export function FileOrganizer({
   onCreateFile,
   onMoveFile,
   onDeleteFile,
+  onUpdateFile,
   onImportLocalFiles,
   onSyncPcFiles,
+  onCheckPcStorage,
+  storageInfo,
   onOpenPcFile,
   onAskToshAboutFile,
   onExtractTasksFromFile,
@@ -85,6 +95,10 @@ export function FileOrganizer({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFileId, setSelectedFileId] = useState<string | null>(files[0]?.id || null);
   const [extractingId, setExtractingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingFileId, setEditingFileId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [showNewForm, setShowNewForm] = useState(false);
   const [newFileName, setNewFileName] = useState('');
   const [newFileContent, setNewFileContent] = useState('');
@@ -297,6 +311,39 @@ export function FileOrganizer({
         </div>
       )}
 
+      {(pcBridgeConnected || storageInfo) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs dark:border-white/10 dark:bg-[#12151C]">
+          <div className="flex flex-wrap items-center gap-4">
+            <div>
+              <span className="text-slate-500 dark:text-slate-400">PC Disk Free: </span>
+              <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                {storageInfo
+                  ? `${formatBytes(storageInfo.freeBytes)} / ${formatBytes(storageInfo.totalBytes)}`
+                  : 'Connected — click Check Storage'}
+              </span>
+            </div>
+            {storageInfo && (
+              <div>
+                <span className="text-slate-500 dark:text-slate-400">Permitted Folders: </span>
+                <span className="font-mono font-medium text-slate-800 dark:text-slate-200 tabular-nums">
+                  {formatBytes(storageInfo.usedByAllowedBytes)} ({storageInfo.fileCount} files)
+                </span>
+              </div>
+            )}
+          </div>
+          {pcBridgeConnected && onCheckPcStorage && (
+            <button
+              type="button"
+              onClick={onCheckPcStorage}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/[0.05] cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Check Storage</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {localBridgeMsg && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300">
           {localBridgeMsg}
@@ -461,14 +508,47 @@ export function FileOrganizer({
                                   </option>
                                 ))}
                               </select>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteFile(file.id)}
-                                aria-label={`Delete ${file.name}`}
-                                className="rounded p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              {confirmDeleteId === file.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmDeleteId(null);
+                                      onDeleteFile(file.id);
+                                    }}
+                                    className="rounded bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="rounded border border-slate-200 px-1.5 py-1 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:text-slate-300 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (file.source === 'pc' || file.source === 'local') {
+                                      setConfirmDeleteId(file.id);
+                                    } else {
+                                      onDeleteFile(file.id);
+                                    }
+                                  }}
+                                  aria-label={`Delete ${file.name}`}
+                                  title={
+                                    file.source === 'pc' || file.source === 'local'
+                                      ? `Delete ${file.name} from device storage`
+                                      : `Delete ${file.name}`
+                                  }
+                                  className="rounded p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -496,7 +576,7 @@ export function FileOrganizer({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {activeFile.source === 'pc' && pcBridgeConnected && onOpenPcFile && (
                     <button
                       type="button"
@@ -507,6 +587,25 @@ export function FileOrganizer({
                       <span>Open on PC</span>
                     </button>
                   )}
+                  {onUpdateFile &&
+                    activeFile.category !== 'image' &&
+                    (isReadableTextFile(activeFile.name) || typeof activeFile.content === 'string') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingFileId === activeFile.id) {
+                            setEditingFileId(null);
+                          } else {
+                            setEditingFileId(activeFile.id);
+                            setEditDraft(activeFile.content ?? activeFile.previewText ?? '');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/[0.05] cursor-pointer"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        <span>{editingFileId === activeFile.id ? 'Cancel Edit' : 'Edit Content'}</span>
+                      </button>
+                    )}
                   {onExtractTasksFromFile && (activeFile.content || activeFile.previewText) && (
                     <button
                       type="button"
@@ -547,6 +646,43 @@ export function FileOrganizer({
                     referrerPolicy="no-referrer"
                     className="max-h-64 w-full object-cover"
                   />
+                </div>
+              ) : editingFileId === activeFile.id && onUpdateFile ? (
+                <div className="space-y-2.5">
+                  <textarea
+                    rows={8}
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    className="w-full rounded-lg border border-amber-500/50 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-900 focus:outline-none dark:bg-[#0B0D11] dark:text-slate-100"
+                  />
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingFileId(null)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingEdit}
+                      onClick={async () => {
+                        setSavingEdit(true);
+                        try {
+                          await onUpdateFile(activeFile, editDraft);
+                          setEditingFileId(null);
+                          setLocalBridgeMsg(`Saved changes to ${activeFile.name}.`);
+                        } finally {
+                          setSavingEdit(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 cursor-pointer"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>{savingEdit ? 'Saving...' : 'Save File'}</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-700 dark:border-white/10 dark:bg-[#0B0D11] dark:text-slate-300">

@@ -1064,14 +1064,14 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
   {
     name: 'organize_files',
     description:
-      'Access, scan, read, open, organize, move, rename, create, or delete permitted files across folders (Downloads, Desktop, Documents, Media, Projects). Requires the "files" app to be authorized.',
+      'Manipulate device storage: scan, read, open, organize, move, rename, create, edit/modify contents, delete files from the device, or check storage space across permitted folders (Downloads, Desktop, Documents, Media, Projects). Requires the "files" app to be authorized.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
           description:
-            'Operation type: "batch_move", "rename", "create_file", "delete", "read_file", "scan_files", or "open_file".',
+            'Operation type: "batch_move", "rename", "create_file", "update_file", "delete", "read_file", "scan_files", "open_file", or "storage_info".',
         },
         operations: {
           type: Type.ARRAY,
@@ -1095,23 +1095,35 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
         },
         fileName: {
           type: Type.STRING,
-          description: 'For "create_file", "read_file", or "open_file": the filename.',
+          description: 'For "create_file", "update_file", "read_file", "open_file", or "delete": exact filename.',
         },
         fileId: {
           type: Type.STRING,
-          description: 'For "read_file" or "open_file": exact fileId.',
+          description: 'For "read_file", "update_file", "open_file", or "delete": exact fileId.',
+        },
+        pcPath: {
+          type: Type.STRING,
+          description: 'Optional full path on PC inside permitted folders.',
         },
         folder: {
           type: Type.STRING,
-          description: 'Target folder.',
+          description: 'Target folder ("Downloads", "Desktop", "Documents", "Media", "Projects").',
         },
         content: {
           type: Type.STRING,
-          description: 'For "create_file": text preview/content of the new file.',
+          description: 'For "create_file" or "update_file": text content to write, append, or use as replacement.',
+        },
+        findText: {
+          type: Type.STRING,
+          description: 'For "update_file": optional substring to replace with `content`.',
+        },
+        append: {
+          type: Type.BOOLEAN,
+          description: 'For "update_file": true to append `content` instead of replacing entire file.',
         },
         deleteFileId: {
           type: Type.STRING,
-          description: 'For "delete": file ID to remove.',
+          description: 'For "delete": file ID to delete from device storage.',
         },
       },
       required: ['action'],
@@ -1120,26 +1132,32 @@ const TOSH_TOOLS: FunctionDeclaration[] = [
   {
     name: 'control_app',
     description:
-      'Operate a specific application in real time (mail, calendar, media, terminal). Requires that specific appId to be authorized.',
+      'Access and modify content inside TOSH workspace apps (mail, calendar, notes, media, terminal) OR real desktop software on the PC ("pc_app": list open apps, launch/close software, or modify/replace/save content inside an active app window). Requires that appId to be authorized.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         appId: {
           type: Type.STRING,
-          description: 'Target app ID: "mail", "calendar", "media", or "terminal".',
+          description: 'Target app ID: "mail", "calendar", "notes", "media", "terminal", or "pc_app" (for real desktop software).',
         },
         command: {
           type: Type.STRING,
           description:
-            'Action to execute. mail: "draft_email" | "send_email" | "mark_all_read"; calendar: "create_event" | "add_task" | "complete_task"; media: "play" | "pause" | "next_track" | "previous_track" | "select_track" | "mute"; terminal: "run_shell".',
+            'Action to execute. mail: "draft_email" | "send_email" | "edit_draft" | "delete_email" | "mark_all_read"; calendar: "create_event" | "update_event" | "delete_event" | "add_task" | "update_task" | "complete_task" | "delete_task"; notes: "create_note" | "update_note" | "append_note" | "delete_note"; media: "play" | "pause" | "next_track" | "previous_track" | "select_track" | "mute"; terminal: "run_shell"; pc_app: "list_running_apps" | "open_software" | "close_software" | "modify_app_content".',
         },
         to: { type: Type.STRING, description: 'Recipient email address (for mail).' },
-        subject: { type: Type.STRING, description: 'Email subject or event/task title.' },
-        body: { type: Type.STRING, description: 'Email body text or shell command string.' },
+        emailId: { type: Type.STRING, description: 'Email ID to edit or delete.' },
+        subject: { type: Type.STRING, description: 'Email subject, note title, or event/task title.' },
+        body: { type: Type.STRING, description: 'Email body, note content, shell command string, or text content to insert/write inside a desktop app.' },
         time: { type: Type.STRING, description: 'Event time range (e.g., "15:30 – 16:00").' },
         location: { type: Type.STRING, description: 'Event location.' },
-        taskId: { type: Type.STRING, description: 'Task ID to complete.' },
+        eventId: { type: Type.STRING, description: 'Calendar event ID to update or delete.' },
+        taskId: { type: Type.STRING, description: 'Task ID to update, complete, or delete.' },
+        noteId: { type: Type.STRING, description: 'Note ID to update or delete.' },
         trackQuery: { type: Type.STRING, description: 'Track title or index to play.' },
+        targetApp: { type: Type.STRING, description: 'For "pc_app": software name or window title (e.g. "notepad", "code", "word", "excel", "chrome", "spotify", "calculator").' },
+        contentMode: { type: Type.STRING, description: 'For "pc_app" modify_app_content: "replace" (select all & replace) or "append" (paste at cursor).' },
+        saveChanges: { type: Type.BOOLEAN, description: 'For "pc_app" modify_app_content: true to also trigger Ctrl+S / Cmd+S after modifying content.' },
       },
       required: ['appId', 'command'],
     },
@@ -1416,12 +1434,13 @@ async function startServer() {
           : 'Files access is currently RESTRICTED (authorized: false). Call request_app_authorization("files", ...) if the user asks to inspect/modify files.',
         `Live App Context (emails, events, tasks, notes, timers, media, saved routines): ${JSON.stringify(body.appContext || {})}`,
         'RULES:',
-        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/organize files, control apps (mail, calendar, tasks, media, terminal), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
+        '1. When the user asks to change settings (brightness, volume, night shift, dark/light mode, DND, Wi-Fi, Bluetooth, power mode, lock screen), read/scan/open/create/edit/delete files from device storage or check storage space (`organize_files`), control or edit content inside apps (`mail`, `calendar`, `notes`, `media`, `terminal`) OR real PC desktop software (`control_app` with `appId: "pc_app"`, commands `list_running_apps`, `open_software`, `close_software`, `modify_app_content`), set timers/alarms, check live weather, do math/unit/currency conversions, manage notes, remember personal facts/contacts (`manage_memory`), build/run routines (`manage_routines`), or launch calls/SMS/WhatsApp/Maps/URLs/apps, ALWAYS call the corresponding function tools.',
         '2. NEVER pretend to execute an action for an app whose `authorized` flag is `false`. If an app is unauthorized, call `request_app_authorization` and clearly tell the user you paused pending their authorization.',
         '3. If a screen image frame is attached, inspect the visual contents carefully and answer or act directly based on what you see on screen.',
-        '4. When the user asks about the contents of one of their permitted files, use the `previewText` already in context or call `organize_files` with `action: "read_file"`.',
+        '4. When the user asks to read, edit, or delete a file in storage, match the exact `id`, `name`, and `pcPath` from `Permitted Files` and call `organize_files` with `action: "read_file" | "update_file" | "delete"`.',
         '5. When organizing a messy folder like Downloads, inspect the exact `fileId`s and group them logically into Documents, Media, Projects, or subPaths using `organize_files` with `action: "batch_move"`.',
-        `6. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
+        '6. When asked to access or modify content inside an external desktop application (e.g. Notepad, VS Code, Word, browser doc), call `control_app` with `appId: "pc_app"` (`open_software` / `list_running_apps` / `modify_app_content`) and/or update backing files via `organize_files` (`update_file`).',
+        `7. Response length preference: ${replyStyle === 'detailed' ? 'provide thorough explanations and helpful context (3-6 sentences)' : 'keep final spoken/displayed responses crisp (1-3 sentences unless summarizing a file, screen, weather, or search result)'}.`,
       ].join('\n');
 
       const executedActions: Array<{
@@ -1784,6 +1803,7 @@ async function startServer() {
             continue;
           }
 
+          let resolvedPayload: Record<string, unknown> = { ...args, targetDevice: args.targetDevice || deviceTarget };
           let summary = `Executed ${callName}`;
           if (callName === 'update_system_setting') {
             const changes: string[] = [];
@@ -1804,20 +1824,38 @@ async function startServer() {
                 : `Updated system settings on ${targetLabel}`;
           } else if (callName === 'organize_files') {
             const ops = Array.isArray(args.operations) ? args.operations.length : 1;
+            const lookupKey = String(args.fileId || args.deleteFileId || args.fileName || '').toLowerCase();
+            const match = (body.files || []).find(
+              (f) =>
+                (args.fileId && f.id === args.fileId) ||
+                (args.deleteFileId && f.id === args.deleteFileId) ||
+                (args.pcPath && f.pcPath === args.pcPath) ||
+                (lookupKey && f.name.toLowerCase() === lookupKey)
+            );
+            if (match) {
+              resolvedPayload = {
+                ...resolvedPayload,
+                fileId: match.id,
+                fileName: match.name,
+                ...(args.action === 'delete' ? { deleteFileId: match.id } : {}),
+                ...(match.pcPath ? { pcPath: match.pcPath } : {}),
+              };
+            }
             if (args.action === 'read_file') {
-              const match = (body.files || []).find(
-                (f) =>
-                  (args.fileId && f.id === args.fileId) ||
-                  (args.fileName && f.name.toLowerCase() === String(args.fileName).toLowerCase())
-              );
               summary = `Read file ${match?.name || String(args.fileName || args.fileId || '')}`;
               if (match?.previewText && !finalText) {
                 webSummaries.push(`${match.name}:\n${match.previewText.slice(0, 600)}`);
               }
             } else if (args.action === 'scan_files') {
               summary = 'Scanned permitted folders';
+            } else if (args.action === 'storage_info') {
+              summary = 'Checked device storage usage';
             } else if (args.action === 'open_file') {
-              summary = `Opened ${String(args.fileName || args.fileId || 'file')}`;
+              summary = `Opened ${match?.name || String(args.fileName || args.fileId || 'file')}`;
+            } else if (args.action === 'delete') {
+              summary = `Deleted ${match?.name || String(args.fileName || args.deleteFileId || 'file')} from storage`;
+            } else if (args.action === 'update_file') {
+              summary = `Modified contents of ${match?.name || String(args.fileName || args.fileId || 'file')}`;
             } else {
               summary =
                 args.action === 'batch_move'
@@ -1869,7 +1907,22 @@ async function startServer() {
                 ? `Created routine "${String(args.name || 'Custom Routine')}"`
                 : `Triggered routine "${String(args.name || 'Routine')}"`;
           } else if (callName === 'control_app') {
-            summary = `${appInfo?.name || requiredAppId}: ${String(args.command)}`;
+            if (requiredAppId === 'pc_app') {
+              const target = String(args.targetApp || 'desktop software');
+              if (args.command === 'modify_app_content') {
+                summary = `Modified content inside ${target}`;
+              } else if (args.command === 'open_software') {
+                summary = `Opened ${target}`;
+              } else if (args.command === 'close_software') {
+                summary = `Closed ${target}`;
+              } else if (args.command === 'list_running_apps') {
+                summary = 'Listed running desktop software';
+              } else {
+                summary = `Desktop Software: ${String(args.command)}`;
+              }
+            } else {
+              summary = `${appInfo?.name || requiredAppId}: ${String(args.command)}`;
+            }
           }
 
           executedActions.push({
@@ -1877,7 +1930,7 @@ async function startServer() {
             tool: callName,
             appId: requiredAppId,
             summary,
-            payload: { ...args, targetDevice: args.targetDevice || deviceTarget },
+            payload: resolvedPayload,
             timestamp: now,
           });
         }
@@ -2261,6 +2314,17 @@ async function startServer() {
       source: 'pc';
       pcPath: string;
     }>;
+    storageInfo?: {
+      freeBytes: number;
+      totalBytes: number;
+      usedByAllowedBytes: number;
+      fileCount: number;
+      updatedAt: string;
+    };
+    runningApps?: Array<{
+      processName: string;
+      title: string;
+    }>;
     queue: BridgeQueuedAction[];
     recentExecutions: Array<{
       id: string;
@@ -2454,6 +2518,8 @@ async function startServer() {
       agentHostname: session.agentHostname,
       allowedFolders: session.allowedFolders || [],
       pcFiles: session.pcFiles || [],
+      storageInfo: session.storageInfo,
+      runningApps: session.runningApps || [],
       pendingCount: session.queue.length,
       recentExecutions: session.recentExecutions,
     };
@@ -2654,6 +2720,13 @@ async function startServer() {
         item.data && typeof item.data === 'object' ? (item.data as Record<string, unknown>) : undefined;
       if (dataObj?.type === 'files_list' && Array.isArray(dataObj.files)) {
         session.pcFiles = dataObj.files as BridgeSession['pcFiles'];
+        if (dataObj.storageInfo && typeof dataObj.storageInfo === 'object') {
+          session.storageInfo = dataObj.storageInfo as BridgeSession['storageInfo'];
+        }
+      } else if (dataObj?.type === 'storage_info' && dataObj.storageInfo && typeof dataObj.storageInfo === 'object') {
+        session.storageInfo = dataObj.storageInfo as BridgeSession['storageInfo'];
+      } else if (dataObj?.type === 'running_apps' && Array.isArray(dataObj.apps)) {
+        session.runningApps = dataObj.apps as BridgeSession['runningApps'];
       }
       session.recentExecutions.unshift({
         id: String(item.id || Date.now()),
@@ -2670,9 +2743,9 @@ async function startServer() {
 
   app.get('/api/bridge/agent.mjs', (_req, res) => {
     const agentScript = `#!/usr/bin/env node
-// TOSH PC Companion Agent v3.0 (Windows / macOS / Linux)
+// TOSH PC Companion Agent v4.0 (Windows / macOS / Linux)
 // Run: node tosh-pc-agent.mjs --server="https://..." --pair="pc-..." --token="..." --allow="downloads,documents,desktop"
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -2763,17 +2836,37 @@ function resolveInsideSandbox(relTarget) {
   return resolved;
 }
 
-async function runSafe(bin, args) {
+async function runSafe(bin, args, extraEnv) {
   try {
-    const res = await execFileAsync(bin, args, { timeout: 10000, windowsHide: true });
+    const res = await execFileAsync(bin, args, {
+      timeout: 12000,
+      windowsHide: true,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+    });
     return { ok: true, stdout: (res.stdout || '').trim() };
   } catch (err) {
     return { ok: false, error: err?.stderr?.trim() || err?.message || 'command failed' };
   }
 }
 
-async function runPowerShell(script) {
-  return runSafe('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+async function runWithStdin(bin, args, stdinText) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      let stderr = '';
+      child.stderr?.on('data', (d) => { stderr += String(d); });
+      child.on('error', (err) => resolve({ ok: false, error: err.message }));
+      child.on('close', (code) => resolve({ ok: code === 0, error: stderr.trim() || undefined }));
+      child.stdin?.write(String(stdinText || ''));
+      child.stdin?.end();
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || 'spawn failed' });
+    }
+  });
+}
+
+async function runPowerShell(script, extraEnv) {
+  return runSafe('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], extraEnv);
 }
 
 async function setBrightness(rawVal) {
@@ -3330,6 +3423,184 @@ async function handleControlApp(p) {
     return { ok: true, summary, output: detail };
   }
 
+  if (appId === 'pc_app') {
+    if (cmd === 'list_running_apps') {
+      if (platform === 'win32') {
+        const r = await runPowerShell(\`Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 25 | ForEach-Object { "$($_.ProcessName)||$($_.MainWindowTitle)" }\`);
+        const list = (r.stdout || '').split(/\\r?\\n/).map((line) => {
+          const [proc, ...rest] = line.split('||');
+          return { processName: (proc || '').trim(), title: rest.join('||').trim() };
+        }).filter((x) => x.processName);
+        return {
+          ok: r.ok,
+          summary: \`Found \${list.length} open software window(s)\`,
+          output: list.map((a) => \`\${a.processName} — \${a.title}\`).join('\\n') || 'No active windowed apps found',
+          data: { type: 'running_apps', apps: list },
+        };
+      }
+      if (platform === 'darwin') {
+        const r = await runSafe('osascript', ['-e', 'tell application "System Events" to get name of (processes where background only is false)']);
+        const list = (r.stdout || '').split(',').map((s) => s.trim()).filter(Boolean).map((name) => ({ processName: name, title: name }));
+        return {
+          ok: r.ok,
+          summary: \`Found \${list.length} open app(s)\`,
+          output: list.map((a) => a.processName).join('\\n'),
+          data: { type: 'running_apps', apps: list },
+        };
+      }
+      const r = await runSafe('ps', ['-eo', 'comm=']);
+      const list = Array.from(new Set((r.stdout || '').split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean))).slice(0, 25).map((name) => ({ processName: name, title: name }));
+      return {
+        ok: r.ok,
+        summary: \`Found \${list.length} running process(es)\`,
+        output: list.map((a) => a.processName).join('\\n'),
+        data: { type: 'running_apps', apps: list },
+      };
+    }
+
+    const rawApp = String(p.targetApp || '').replace(/[^a-zA-Z0-9 ._()-]/g, '').trim().slice(0, 60);
+    const appKey = rawApp.toLowerCase();
+
+    if (cmd === 'open_software') {
+      if (!rawApp) return { ok: false, summary: 'Specify software name to open' };
+      const winAllow = {
+        notepad: ['notepad.exe', []],
+        word: ['explorer.exe', ['winword.exe']],
+        winword: ['explorer.exe', ['winword.exe']],
+        excel: ['explorer.exe', ['excel.exe']],
+        powerpoint: ['explorer.exe', ['powerpnt.exe']],
+        code: ['cmd.exe', ['/c', 'start', '', 'code']],
+        vscode: ['cmd.exe', ['/c', 'start', '', 'code']],
+        chrome: ['cmd.exe', ['/c', 'start', '', 'chrome']],
+        edge: ['cmd.exe', ['/c', 'start', '', 'msedge']],
+        firefox: ['cmd.exe', ['/c', 'start', '', 'firefox']],
+        spotify: ['cmd.exe', ['/c', 'start', '', 'spotify:']],
+        vlc: ['cmd.exe', ['/c', 'start', '', 'vlc']],
+        calculator: ['calc.exe', []],
+        calc: ['calc.exe', []],
+        paint: ['mspaint.exe', []],
+        mspaint: ['mspaint.exe', []],
+        explorer: ['explorer.exe', [cfg.sandboxDir]],
+        terminal: ['cmd.exe', ['/c', 'start', '', 'wt.exe']],
+        obsidian: ['cmd.exe', ['/c', 'start', '', 'obsidian://']],
+        slack: ['cmd.exe', ['/c', 'start', '', 'slack://']],
+        discord: ['cmd.exe', ['/c', 'start', '', 'discord://']],
+      };
+      if (platform === 'win32') {
+        const mapped = Object.hasOwn(winAllow, appKey) ? winAllow[appKey] : null;
+        if (mapped) {
+          const r = await runSafe(mapped[0], mapped[1]);
+          return { ok: r.ok, summary: \`Opened \${rawApp} on PC\` };
+        }
+        const safeExecName = rawApp.replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeExecName) return { ok: false, summary: 'Unsupported software name' };
+        const r = await runPowerShell(\`Start-Process -FilePath $env:TOSH_LAUNCH_APP\`, { TOSH_LAUNCH_APP: safeExecName });
+        return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp} on PC\` : \`Could not find \${rawApp} on PC\` };
+      }
+      if (platform === 'darwin') {
+        const r = await runSafe('open', ['-a', rawApp]);
+        return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
+      }
+      const r = await runSafe(appKey.replace(/[^a-z0-9_-]/g, ''), []);
+      return { ok: r.ok, summary: r.ok ? \`Opened \${rawApp}\` : \`Could not open \${rawApp}\` };
+    }
+
+    if (cmd === 'close_software') {
+      if (!rawApp) return { ok: false, summary: 'Specify software name to close' };
+      const cleanProc = rawApp.replace(/\\.exe$/i, '').replace(/[^a-zA-Z0-9 _-]/g, '');
+      const protectedProcs = new Set(['explorer', 'winlogon', 'csrss', 'lsass', 'svchost', 'services', 'system', 'dwm', 'finder']);
+      if (!cleanProc || protectedProcs.has(cleanProc.toLowerCase())) {
+        return { ok: false, summary: \`Blocked closing system process \${cleanProc}\` };
+      }
+      if (platform === 'win32') {
+        const r = await runPowerShell(\`$p = Get-Process | Where-Object { $_.ProcessName -like "*$($env:TOSH_CLOSE_APP)*" -or $_.MainWindowTitle -like "*$($env:TOSH_CLOSE_APP)*" }; if ($p) { $p | ForEach-Object { if (-not $_.CloseMainWindow()) { $_ | Stop-Process -Force } }; 'ok' } else { exit 1 }\`, { TOSH_CLOSE_APP: cleanProc });
+        return { ok: r.ok, summary: r.ok ? \`Closed \${rawApp}\` : \`No running window matched \${rawApp}\` };
+      }
+      if (platform === 'darwin') {
+        const r = await runSafe('osascript', ['-e', \`tell application "\${cleanProc.replace(/"/g, '')}" to quit\`]);
+        return { ok: r.ok, summary: r.ok ? \`Quit \${rawApp}\` : \`Could not quit \${rawApp}\` };
+      }
+      const r = await runSafe('pkill', ['-f', cleanProc]);
+      return { ok: r.ok, summary: \`Closed \${rawApp}\` };
+    }
+
+    if (cmd === 'modify_app_content') {
+      const text = String(p.body || p.content || '');
+      if (!text) return { ok: false, summary: 'No content text provided to write into the app' };
+      const replaceAll = String(p.contentMode || '').toLowerCase() === 'replace';
+      const saveChanges = Boolean(p.saveChanges);
+
+      if (platform === 'win32') {
+        const script = \`
+Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -AssemblyName System.Windows.Forms
+Set-Clipboard -Value $env:TOSH_CLIP_TEXT
+$w = New-Object -ComObject WScript.Shell
+$target = $env:TOSH_TARGET_APP
+if ($target) {
+  $proc = Get-Process | Where-Object { $_.MainWindowTitle -ne '' -and ($_.ProcessName -like "*$target*" -or $_.MainWindowTitle -like "*$target*") } | Select-Object -First 1
+  if ($proc) {
+    try { [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id) } catch { $w.AppActivate($proc.MainWindowTitle) | Out-Null }
+    Start-Sleep -Milliseconds 350
+  } else {
+    try { $w.AppActivate($target) | Out-Null; Start-Sleep -Milliseconds 350 } catch {}
+  }
+}
+if ($env:TOSH_REPLACE_ALL -eq '1') {
+  $w.SendKeys('^a')
+  Start-Sleep -Milliseconds 120
+}
+$w.SendKeys('^v')
+Start-Sleep -Milliseconds 150
+if ($env:TOSH_SAVE_CHANGES -eq '1') {
+  $w.SendKeys('^s')
+}
+'ok'
+\`;
+        const r = await runPowerShell(script, {
+          TOSH_CLIP_TEXT: text,
+          TOSH_TARGET_APP: rawApp,
+          TOSH_REPLACE_ALL: replaceAll ? '1' : '0',
+          TOSH_SAVE_CHANGES: saveChanges ? '1' : '0',
+        });
+        return {
+          ok: r.ok,
+          summary: r.ok
+            ? \`Updated content inside \${rawApp || 'active window'}\${saveChanges ? ' & saved' : ''}\`
+            : \`Failed to inject content into \${rawApp || 'active window'}\`,
+        };
+      }
+
+      if (platform === 'darwin') {
+        await runWithStdin('pbcopy', [], text);
+        const safeMacApp = rawApp.replace(/"/g, '');
+        const lines = [];
+        if (safeMacApp) lines.push(\`tell application "\${safeMacApp}" to activate\`, 'delay 0.35');
+        lines.push('tell application "System Events"');
+        if (replaceAll) lines.push('keystroke "a" using command down', 'delay 0.12');
+        lines.push('keystroke "v" using command down', 'delay 0.15');
+        if (saveChanges) lines.push('keystroke "s" using command down');
+        lines.push('end tell');
+        const r = await runSafe('osascript', ['-e', lines.join('\\n')]);
+        return {
+          ok: r.ok,
+          summary: r.ok
+            ? \`Updated content inside \${rawApp || 'active app'}\${saveChanges ? ' & saved' : ''}\`
+            : \`macOS Accessibility permission may be needed to control \${rawApp || 'active app'}\`,
+        };
+      }
+
+      if (platform === 'linux') {
+        await runWithStdin('xclip', ['-selection', 'clipboard'], text);
+        if (rawApp) await runSafe('wmctrl', ['-a', rawApp]);
+        if (replaceAll) await runSafe('xdotool', ['key', 'ctrl+a']);
+        const r = await runSafe('xdotool', ['key', 'ctrl+v']);
+        if (saveChanges) await runSafe('xdotool', ['key', 'ctrl+s']);
+        return { ok: r.ok, summary: \`Updated content inside \${rawApp || 'active window'}\` };
+      }
+    }
+  }
+
   return { ok: true, summary: \`PC synced: \${appId} (\${cmd})\` };
 }
 
@@ -3348,15 +3619,56 @@ async function handleLaunchShortcut(p) {
   return { ok: true, summary: \`PC synced shortcut: \${act}\` };
 }
 
+async function getStorageSummary(files) {
+  const usedByAllowedBytes = (files || []).reduce((acc, f) => acc + (Number(f.sizeBytes) || 0), 0);
+  let freeBytes = 0;
+  let totalBytes = 0;
+  try {
+    const st = await fs.statfs(cfg.sandboxDir);
+    freeBytes = Number(st.bavail || st.bfree || 0) * Number(st.bsize || 4096);
+    totalBytes = Number(st.blocks || 0) * Number(st.bsize || 4096);
+  } catch {
+    // statfs optional on older filesystems
+  }
+  return {
+    freeBytes,
+    totalBytes,
+    usedByAllowedBytes,
+    fileCount: (files || []).length,
+    updatedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+}
+
+function findMatchingPermittedRoot(folderName) {
+  const want = String(folderName || '').trim().toLowerCase();
+  if (!want) return cfg.sandboxDir;
+  const matched = cfg.allowedRoots.find((r) => path.basename(r).toLowerCase() === want);
+  return matched || cfg.sandboxDir;
+}
+
 async function handleOrganizeFiles(p) {
   await fs.mkdir(cfg.sandboxDir, { recursive: true });
   if (p.action === 'scan_files') {
     const files = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(files);
     return {
       ok: true,
       summary: \`Scanned \${files.length} file(s) across \${cfg.allowedRoots.length} permitted folder(s)\`,
       output: files.slice(0, 12).map((f) => \`[\${f.folder}] \${f.name}\`).join(', '),
-      data: { type: 'files_list', files },
+      data: { type: 'files_list', files, storageInfo },
+    };
+  }
+  if (p.action === 'storage_info') {
+    const files = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(files);
+    const freeGb = (storageInfo.freeBytes / (1024 ** 3)).toFixed(1);
+    const totalGb = (storageInfo.totalBytes / (1024 ** 3)).toFixed(1);
+    const usedMb = (storageInfo.usedByAllowedBytes / (1024 ** 2)).toFixed(1);
+    return {
+      ok: true,
+      summary: \`PC Storage: \${freeGb} GB free of \${totalGb} GB (\${storageInfo.fileCount} files, \${usedMb} MB in permitted folders)\`,
+      output: \`Free: \${freeGb} GB / \${totalGb} GB · Permitted folder usage: \${usedMb} MB across \${storageInfo.fileCount} file(s)\`,
+      data: { type: 'storage_info', storageInfo },
     };
   }
   if (p.action === 'read_file') {
@@ -3388,25 +3700,95 @@ async function handleOrganizeFiles(p) {
     await openUriOrApp(safePath);
     return { ok: true, summary: \`Opened \${match.name} on PC\` };
   }
+  if (p.action === 'delete') {
+    const files = await scanAllowedFiles();
+    const q = String(p.fileName || '').toLowerCase();
+    const idLookup = p.deleteFileId || p.fileId;
+    const match = files.find((f) => (idLookup && f.id === idLookup) || (p.pcPath && f.pcPath === p.pcPath) || (q && f.name.toLowerCase() === q));
+    const targetCandidate = match?.pcPath || (typeof p.pcPath === 'string' ? p.pcPath : '');
+    if (!targetCandidate) {
+      return { ok: false, summary: 'File to delete was not found in permitted PC folders' };
+    }
+    const safePath = await resolveInsideAllowed(targetCandidate);
+    const st = await fs.stat(safePath);
+    await fs.unlink(safePath);
+    const updatedFiles = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(updatedFiles);
+    return {
+      ok: true,
+      summary: \`Deleted \${path.basename(safePath)} (\${st.size} B) from PC storage\`,
+      output: \`Removed \${safePath}\`,
+      data: { type: 'files_list', files: updatedFiles, storageInfo },
+    };
+  }
+  if (p.action === 'update_file') {
+    const files = await scanAllowedFiles();
+    const q = String(p.fileName || '').toLowerCase();
+    const match = files.find((f) => (p.fileId && f.id === p.fileId) || (p.pcPath && f.pcPath === p.pcPath) || (q && f.name.toLowerCase() === q));
+    const targetCandidate = match?.pcPath || (typeof p.pcPath === 'string' ? p.pcPath : '');
+    if (!targetCandidate) {
+      return { ok: false, summary: 'File to edit was not found in permitted PC folders' };
+    }
+    const safePath = await resolveInsideAllowed(targetCandidate);
+    let nextContent = String(p.content || '');
+    if (typeof p.findText === 'string' && p.findText.length > 0) {
+      const current = await fs.readFile(safePath, 'utf8');
+      nextContent = current.split(p.findText).join(nextContent);
+    } else if (p.append === true) {
+      const current = await fs.readFile(safePath, 'utf8');
+      nextContent = current + (current.endsWith('\\n') ? '' : '\\n') + nextContent;
+    }
+    await fs.writeFile(safePath, nextContent, 'utf8');
+    const updatedFiles = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(updatedFiles);
+    return {
+      ok: true,
+      summary: \`Modified \${path.basename(safePath)} on PC\`,
+      output: nextContent.slice(0, 1200),
+      data: { type: 'files_list', files: updatedFiles, storageInfo },
+    };
+  }
   if (p.action === 'create_file' && typeof p.fileName === 'string') {
     const folder = typeof p.folder === 'string' ? p.folder : 'Documents';
     const safeName = path.basename(p.fileName);
-    const dir = resolveInsideSandbox(folder);
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(resolveInsideSandbox(path.join(folder, safeName)), String(p.content || ''), 'utf8');
-    return { ok: true, summary: \`Created \${safeName} in \${folder}\` };
+    const rootDir = findMatchingPermittedRoot(folder);
+    const targetPath = rootDir === cfg.sandboxDir
+      ? resolveInsideSandbox(path.join(folder, safeName))
+      : await resolveInsideAllowed(path.join(rootDir, safeName));
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    await fs.writeFile(targetPath, String(p.content || ''), 'utf8');
+    const updatedFiles = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(updatedFiles);
+    return {
+      ok: true,
+      summary: \`Created \${safeName} in \${path.basename(path.dirname(targetPath))}\`,
+      data: { type: 'files_list', files: updatedFiles, storageInfo },
+    };
   }
   if ((p.action === 'batch_move' || p.action === 'rename') && Array.isArray(p.operations)) {
+    const files = await scanAllowedFiles();
     let moved = 0;
     for (const op of p.operations) {
       if (!op || typeof op !== 'object') continue;
       const folder = String(op.targetFolder || 'Documents');
-      const sub = typeof op.subPath === 'string' ? op.subPath : '';
-      const destDir = resolveInsideSandbox(sub ? path.join(folder, sub) : folder);
+      const sub = typeof op.subPath === 'string' ? path.basename(op.subPath) : '';
+      const baseRoot = findMatchingPermittedRoot(folder);
+      const destDir = baseRoot === cfg.sandboxDir
+        ? resolveInsideSandbox(sub ? path.join(folder, sub) : folder)
+        : await resolveInsideAllowed(sub ? path.join(baseRoot, sub) : baseRoot);
       await fs.mkdir(destDir, { recursive: true });
-      if (typeof op.newName === 'string') {
+      const srcFile = files.find((f) => f.id === op.fileId);
+      if (srcFile) {
+        const safeSrc = await resolveInsideAllowed(srcFile.pcPath);
+        const destName = typeof op.newName === 'string' ? path.basename(op.newName) : path.basename(safeSrc);
+        const safeDest = await resolveInsideAllowed(path.join(destDir, destName));
+        if (safeSrc !== safeDest) {
+          await fs.rename(safeSrc, safeDest);
+          moved++;
+        }
+      } else if (typeof op.newName === 'string') {
         const safeNew = path.basename(op.newName);
-        const targetPath = resolveInsideSandbox(path.join(folder, sub, safeNew));
+        const targetPath = await resolveInsideAllowed(path.join(destDir, safeNew));
         try {
           await fs.access(targetPath);
         } catch {
@@ -3415,7 +3797,13 @@ async function handleOrganizeFiles(p) {
         moved++;
       }
     }
-    return { ok: true, summary: \`Organized \${moved} item(s) in \${cfg.sandboxDir}\` };
+    const updatedFiles = await scanAllowedFiles();
+    const storageInfo = await getStorageSummary(updatedFiles);
+    return {
+      ok: true,
+      summary: \`Organized \${moved} item(s) on PC\`,
+      data: { type: 'files_list', files: updatedFiles, storageInfo },
+    };
   }
   return { ok: true, summary: 'File workspace synced inside ' + cfg.sandboxDir };
 }

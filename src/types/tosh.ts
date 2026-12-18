@@ -13,7 +13,8 @@ export type AppId =
   | 'calendar'
   | 'media'
   | 'mail'
-  | 'notes';
+  | 'notes'
+  | 'pc_app';
 
 export interface SystemSettings {
   brightness: number; // 15 - 100
@@ -190,3 +191,17 @@ export interface ScreenSnapshot {
   imageDataUrl: string;
   analysis: string;
 }
+
+export interface PcStorageInfo {
+  freeBytes: number;
+  totalBytes: number;
+  usedByAllowedBytes: number;
+  fileCount: number;
+  updatedAt?: string;
+}
+
+export interface RunningPcApp {
+  processName: string;
+  title: string;
+}
+

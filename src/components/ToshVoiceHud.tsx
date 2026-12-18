@@ -2,6 +2,7 @@ import { Mic, Square, Volume2, X } from 'lucide-react';
 import { CoreState, ProteusEmblem } from './AcousticCore';
 
 interface ToshVoiceHudProps {
+  hidden?: boolean;
   coreState: CoreState;
   amplitude: number;
   liveTranscript: string;
@@ -15,6 +16,7 @@ interface ToshVoiceHudProps {
 const BAR_WEIGHTS = [0.35, 0.58, 0.82, 1, 0.72, 0.94, 0.85, 0.62, 0.9, 0.75, 0.48, 0.36];
 
 export function ToshVoiceHud({
+  hidden,
   coreState,
   amplitude,
   liveTranscript,
@@ -24,6 +26,7 @@ export function ToshVoiceHud({
   onStopSpeaking,
   onStartVoice,
 }: ToshVoiceHudProps) {
+  if (hidden) return null;
   const isVisible = coreState !== 'standby';
 
   if (!isVisible && !wakeWordEnabled) return null;
