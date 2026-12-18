@@ -21,6 +21,7 @@ import { CoreState, ProteusEmblem } from './AcousticCore';
 interface LiveTalkModalProps {
   open: boolean;
   coreState: CoreState;
+  isListening: boolean;
   amplitude: number;
   liveTranscript: string;
   latestTurn: ConversationTurn | null;
@@ -42,6 +43,7 @@ const WAVE_BARS = [0.3, 0.55, 0.85, 1, 0.72, 0.92, 0.68, 0.96, 0.78, 0.52, 0.34]
 export function LiveTalkModal({
   open,
   coreState,
+  isListening,
   amplitude,
   liveTranscript,
   latestTurn,
@@ -91,19 +93,25 @@ export function LiveTalkModal({
 
   const statusText =
     coreState === 'listening'
-      ? 'Listening'
+      ? 'Always Listening — speak anytime until stopped'
       : coreState === 'processing'
-      ? 'Thinking'
+      ? isListening
+        ? 'Thinking (mic still listening)'
+        : 'Thinking'
       : coreState === 'speaking'
-      ? 'Speaking — tap to interrupt'
-      : 'Paused — tap mic to speak';
+      ? isListening
+        ? 'Speaking & still listening — speak anytime to interrupt'
+        : 'Speaking — tap to interrupt'
+      : 'Paused — tap Speak to start always-listening';
 
   const handlePrimaryOrbAction = () => {
-    if (coreState === 'listening') {
-      onStopListening();
-    } else if (coreState === 'speaking') {
+    if (coreState === 'speaking') {
       onStopSpeaking();
-      setTimeout(() => onStartListening(), 120);
+      if (!isListening) {
+        setTimeout(() => onStartListening(), 120);
+      }
+    } else if (isListening) {
+      onStopListening();
     } else if (coreState === 'standby') {
       onStartListening();
     }
@@ -282,15 +290,15 @@ export function LiveTalkModal({
             <button
               type="button"
               onClick={onToggleHandsFreeLoop}
-              title="Automatically resume listening after TOSH replies"
+              title="Keep microphone continuously listening even while TOSH speaks"
               className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                handsFreeLoop
+                isListening
                   ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                   : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-white/15 dark:bg-white/[0.04] dark:text-slate-300'
               }`}
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              <span>{handsFreeLoop ? 'Auto-Listen On' : 'Single Turn'}</span>
+              <span>{isListening ? 'Always Listen On' : 'Mic Paused'}</span>
             </button>
 
             <button
@@ -318,26 +326,30 @@ export function LiveTalkModal({
           </div>
 
           <div className="flex items-center gap-2">
-            {coreState === 'listening' ? (
+            {coreState === 'speaking' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onStopSpeaking();
+                  if (!isListening) {
+                    setTimeout(() => onStartListening(), 120);
+                  }
+                }}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 dark:bg-sky-400 dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Mic className="h-4 w-4" />
+                <span>Interrupt</span>
+              </button>
+            )}
+
+            {isListening ? (
               <button
                 type="button"
                 onClick={onStopListening}
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-amber-600 px-5 py-2 text-xs font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
-                <span>Send Turn</span>
-              </button>
-            ) : coreState === 'speaking' ? (
-              <button
-                type="button"
-                onClick={() => {
-                  onStopSpeaking();
-                  setTimeout(() => onStartListening(), 120);
-                }}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-sky-600 px-5 py-2 text-xs font-semibold text-white hover:bg-sky-700 dark:bg-sky-400 dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Mic className="h-4 w-4" />
-                <span>Interrupt</span>
+                <span>Stop Mic</span>
               </button>
             ) : (
               <button

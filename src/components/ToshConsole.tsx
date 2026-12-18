@@ -63,7 +63,7 @@ const STARTER_COMMANDS = [
 
 const STATE_LABEL: Record<CoreState, string> = {
   standby: 'Standby · Ready for voice or text',
-  listening: 'Live voice active · Press Stop to end',
+  listening: 'Always listening · Press Stop to end',
   processing: 'Executing system plan',
   speaking: 'Speaking · Speak anytime to interrupt',
 };

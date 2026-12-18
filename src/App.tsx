@@ -209,11 +209,23 @@ export default function App() {
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const recognitionRestartTimerRef = useRef<number | null>(null);
+  const keepListeningRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const analyserRafRef = useRef<number>(0);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const speakAnimRef = useRef<number>(0);
+  const speakGenRef = useRef(0);
+  const speakAbortRef = useRef<AbortController | null>(null);
+  const isSpeakingRef = useRef(false);
+  const isProcessingRef = useRef(false);
+  const lastSpokenTextRef = useRef('');
+  const speechEndGraceUntilRef = useRef(0);
+  const sendCommandRef = useRef<
+    ((overrideText?: string, overrideApps?: AppModule[], screenFrameOverride?: string | null) => Promise<void>) | null
+  >(null);
+  const stopSpeakingRef = useRef<(() => void) | null>(null);
   const bridgePatchQueueRef = useRef<Record<string, unknown>>({});
   const bridgePatchTimerRef = useRef<number | null>(null);
   const lastHardwarePushAtRef = useRef<Partial<Record<keyof SystemSettings, number>>>({});
@@ -222,7 +234,6 @@ export default function App() {
   const seenBridgeExecIdsRef = useRef<Set<string>>(new Set());
   const filesRef = useRef<VirtualFile[]>(files);
   filesRef.current = files;
-  const wasSpeakingForLiveRef = useRef(false);
 
   const activeSettings = settingsByDevice[deviceTarget];
   const filesAuthorized = apps.find((a) => a.id === 'files')?.authorized ?? true;
@@ -583,6 +594,11 @@ export default function App() {
   );
 
   const stopSpeaking = useCallback(() => {
+    speakGenRef.current += 1;
+    if (speakAbortRef.current) {
+      speakAbortRef.current.abort();
+      speakAbortRef.current = null;
+    }
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current = null;
@@ -591,9 +607,14 @@ export default function App() {
       window.speechSynthesis.cancel();
     }
     cancelAnimationFrame(speakAnimRef.current);
+    if (isSpeakingRef.current) {
+      speechEndGraceUntilRef.current = Date.now() + 550;
+    }
+    isSpeakingRef.current = false;
     setIsSpeaking(false);
     setAmplitude(0);
   }, []);
+  stopSpeakingRef.current = stopSpeaking;
 
   // Speak via Gemini TTS (/api/tosh/speak) with reliable browser SpeechSynthesis fallback
   const speakText = useCallback(
@@ -603,12 +624,23 @@ export default function App() {
       if (activeSettings.voiceMuted && !voiceOverride) return;
 
       stopSpeaking();
+      const myGen = ++speakGenRef.current;
+      lastSpokenTextRef.current = clean;
       setLastSpokenText(clean);
 
+      const finishSpeech = () => {
+        if (speakGenRef.current !== myGen) return;
+        cancelAnimationFrame(speakAnimRef.current);
+        speechEndGraceUntilRef.current = Date.now() + 550;
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        setAmplitude(0);
+      };
+
       const speakWithBrowserFallback = () => {
+        if (speakGenRef.current !== myGen) return;
         if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-          setIsSpeaking(false);
-          setAmplitude(0);
+          finishSpeech();
           return;
         }
         try {
@@ -617,37 +649,33 @@ export default function App() {
           utt.rate = 1.02;
           let tick = 0;
           const anim = () => {
-            if (!window.speechSynthesis.speaking) return;
+            if (speakGenRef.current !== myGen || !window.speechSynthesis.speaking) return;
             tick += 0.25;
             setAmplitude(0.3 + Math.abs(Math.sin(tick)) * 0.5);
             speakAnimRef.current = requestAnimationFrame(anim);
           };
           utt.onstart = () => {
+            if (speakGenRef.current !== myGen) return;
+            isSpeakingRef.current = true;
             setIsSpeaking(true);
             anim();
           };
-          utt.onend = () => {
-            cancelAnimationFrame(speakAnimRef.current);
-            setIsSpeaking(false);
-            setAmplitude(0);
-          };
-          utt.onerror = () => {
-            cancelAnimationFrame(speakAnimRef.current);
-            setIsSpeaking(false);
-            setAmplitude(0);
-          };
+          utt.onend = finishSpeech;
+          utt.onerror = finishSpeech;
+          isSpeakingRef.current = true;
           setIsSpeaking(true);
           window.speechSynthesis.speak(utt);
         } catch {
-          setIsSpeaking(false);
-          setAmplitude(0);
+          finishSpeech();
         }
       };
 
       const controller = new AbortController();
+      speakAbortRef.current = controller;
       const timeoutId = setTimeout(() => controller.abort(), 9000);
 
       try {
+        isSpeakingRef.current = true;
         setIsSpeaking(true);
         const res = await fetch('/api/tosh/speak', {
           method: 'POST',
@@ -659,43 +687,48 @@ export default function App() {
           }),
         });
         clearTimeout(timeoutId);
+        if (speakGenRef.current !== myGen) return;
         if (!res.ok) {
           speakWithBrowserFallback();
           return;
         }
         const data = await parseApiJson<{ audioBase64?: string }>(res);
+        if (speakGenRef.current !== myGen) return;
         if (!data.audioBase64) {
           speakWithBrowserFallback();
           return;
         }
 
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-        audio.volume = Math.min(1, Math.max(0, activeSettings.volume / 100));
+        audio.volume = activeSettings.voiceMuted
+          ? 0
+          : Math.min(1, Math.max(0, activeSettings.volume / 100));
         audioPlayerRef.current = audio;
 
         let tick = 0;
         const animateVoice = () => {
-          if (!audioPlayerRef.current || audioPlayerRef.current.paused) return;
+          if (speakGenRef.current !== myGen || !audioPlayerRef.current || audioPlayerRef.current.paused) return;
           tick += 0.25;
           setAmplitude(0.35 + Math.abs(Math.sin(tick)) * 0.55);
           speakAnimRef.current = requestAnimationFrame(animateVoice);
         };
 
         audio.onplay = () => {
+          if (speakGenRef.current !== myGen) return;
+          isSpeakingRef.current = true;
           animateVoice();
         };
-        audio.onended = () => {
-          cancelAnimationFrame(speakAnimRef.current);
-          setIsSpeaking(false);
-          setAmplitude(0);
-        };
+        audio.onended = finishSpeech;
         audio.onerror = () => {
+          if (speakGenRef.current !== myGen) return;
           speakWithBrowserFallback();
         };
         await audio.play();
       } catch {
         clearTimeout(timeoutId);
-        speakWithBrowserFallback();
+        if (speakGenRef.current === myGen) {
+          speakWithBrowserFallback();
+        }
       }
     },
     [activeSettings.voiceMuted, activeSettings.voiceName, activeSettings.volume, stopSpeaking]
@@ -1486,10 +1519,41 @@ export default function App() {
     ]
   );
 
-  // Stop voice helper
+  sendCommandRef.current = sendCommand;
+  isProcessingRef.current = isProcessing;
+  isSpeakingRef.current = isSpeaking;
+
+  const isLikelySelfEcho = useCallback((candidate: string) => {
+    if (!isSpeakingRef.current && Date.now() >= speechEndGraceUntilRef.current) return false;
+    const norm = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const cand = norm(candidate);
+    const spoken = norm(lastSpokenTextRef.current);
+    if (!cand || !spoken) return false;
+    if (/^(?:stop|stop talking|quiet|be quiet|silence|shut up|hold on|pause|cancel|hey tosh|tosh)$/.test(cand)) {
+      return false;
+    }
+    if (cand.length >= 4 && spoken.includes(cand)) return true;
+    const candWords = cand.split(' ').filter(Boolean);
+    if (candWords.length < 2) return false;
+    const spokenSet = new Set(spoken.split(' ').filter(Boolean));
+    const hits = candWords.filter((w) => spokenSet.has(w)).length;
+    return hits / candWords.length >= 0.72;
+  }, []);
+
+  // Stop voice helper (explicitly ends continuous listening mode)
   const stopVoiceCapture = useCallback(() => {
+    keepListeningRef.current = false;
+    if (recognitionRestartTimerRef.current !== null) {
+      window.clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
+    }
     cancelAnimationFrame(analyserRafRef.current);
-    setAmplitude(0);
+    if (!isSpeakingRef.current) setAmplitude(0);
     setIsListening(false);
 
     if (recognitionRef.current) {
@@ -1504,6 +1568,7 @@ export default function App() {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
+    mediaRecorderRef.current = null;
 
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -1518,14 +1583,21 @@ export default function App() {
   }, [stopVoiceCapture]);
 
   const toggleVoiceCapture = useCallback(async () => {
-    if (isListening) {
+    if (isListening || keepListeningRef.current) {
       stopVoiceCapture();
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       micStreamRef.current = stream;
+      keepListeningRef.current = true;
       setIsListening(true);
 
       // Real-time Web Audio amplitude meter for AcousticCore
@@ -1538,13 +1610,15 @@ export default function App() {
         const buf = new Uint8Array(analyser.frequencyBinCount);
 
         const sample = () => {
-          if (!micStreamRef.current) {
+          if (!micStreamRef.current || !keepListeningRef.current) {
             void audioCtx.close();
             return;
           }
           analyser.getByteFrequencyData(buf);
           const avg = buf.reduce((acc, v) => acc + v, 0) / buf.length;
-          setAmplitude(Math.min(1, avg / 110));
+          if (!isSpeakingRef.current) {
+            setAmplitude(Math.min(1, avg / 110));
+          }
           analyserRafRef.current = requestAnimationFrame(sample);
         };
         sample();
@@ -1557,77 +1631,148 @@ export default function App() {
         (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
 
       if (SpeechRec) {
-        const rec = new SpeechRec() as {
-          lang: string;
-          interimResults: boolean;
-          continuous: boolean;
-          onresult: (ev: {
-            results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
-          }) => void;
-          onerror: () => void;
-          onend: () => void;
-          start: () => void;
-          stop: () => void;
-        };
-        rec.lang = 'en-US';
-        rec.interimResults = true;
-        rec.continuous = false;
+        const spawnRecognizer = () => {
+          if (!keepListeningRef.current) return;
 
-        let finalTranscript = '';
-        rec.onresult = (ev) => {
-          let interim = '';
-          for (let i = 0; i < ev.results.length; i++) {
-            const res = ev.results[i];
-            if (res.isFinal) finalTranscript += res[0].transcript;
-            else interim += res[0].transcript;
-          }
-          setInputValue((finalTranscript + interim).trim());
-        };
-        rec.onerror = () => {
-          stopVoiceCapture();
-        };
-        rec.onend = () => {
-          stopVoiceCapture();
-          if (finalTranscript.trim()) {
-            void sendCommand(finalTranscript.trim());
-          }
-        };
-        recognitionRef.current = rec;
-        rec.start();
-      } else {
-        // Fallback: MediaRecorder -> /api/tosh/transcribe (gemini-3.5-transcribe)
-        const recorder = new MediaRecorder(stream);
-        const chunks: BlobPart[] = [];
-        recorder.ondataavailable = (e) => {
-          if (e.data.size > 0) chunks.push(e.data);
-        };
-        recorder.onstop = async () => {
-          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-          const reader = new FileReader();
-          reader.onloadend = async () => {
-            const base64 = String(reader.result || '');
-            if (!base64) return;
-            setIsProcessing(true);
-            try {
-              const resp = await fetch('/api/tosh/transcribe', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audioBase64: base64, mimeType: blob.type }),
-              });
-              const data = await parseApiJson<{ transcript?: string }>(resp);
-              setIsProcessing(false);
-              if (data.transcript) {
-                setInputValue(data.transcript);
-                void sendCommand(data.transcript);
+          const rec = new SpeechRec() as {
+            lang: string;
+            interimResults: boolean;
+            continuous: boolean;
+            onresult: (ev: {
+              resultIndex: number;
+              results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+            }) => void;
+            onerror: (ev?: { error?: string }) => void;
+            onend: () => void;
+            start: () => void;
+            stop: () => void;
+          };
+          rec.lang = 'en-US';
+          rec.interimResults = true;
+          rec.continuous = true;
+
+          rec.onresult = (ev) => {
+            if (!keepListeningRef.current) return;
+            let interim = '';
+            const startIdx = typeof ev.resultIndex === 'number' ? ev.resultIndex : 0;
+
+            for (let i = startIdx; i < ev.results.length; i++) {
+              const res = ev.results[i];
+              const chunk = (res[0]?.transcript || '').trim();
+              if (!chunk) continue;
+
+              if (res.isFinal) {
+                if (isLikelySelfEcho(chunk)) {
+                  setInputValue('');
+                  continue;
+                }
+                const stopOnly =
+                  isSpeakingRef.current &&
+                  /^(?:stop|stop talking|quiet|be quiet|silence|shut up|hold on|pause)$/i.test(chunk);
+                stopSpeakingRef.current?.();
+                setInputValue('');
+                if (!stopOnly) {
+                  void sendCommandRef.current?.(chunk);
+                }
+              } else {
+                interim += (interim ? ' ' : '') + chunk;
               }
-            } catch {
-              setIsProcessing(false);
+            }
+
+            if (interim && !isLikelySelfEcho(interim)) {
+              setInputValue(interim);
+              if (
+                isSpeakingRef.current &&
+                interim.split(/\s+/).filter(Boolean).length >= 2 &&
+                interim.length >= 6
+              ) {
+                stopSpeakingRef.current?.();
+              }
             }
           };
-          reader.readAsDataURL(blob);
+
+          rec.onerror = (ev) => {
+            const errCode = ev?.error || '';
+            if (errCode === 'not-allowed' || errCode === 'service-not-allowed' || errCode === 'audio-capture') {
+              stopVoiceCapture();
+            }
+          };
+
+          rec.onend = () => {
+            if (recognitionRef.current === rec) {
+              recognitionRef.current = null;
+            }
+            // Browser continuous speech sessions auto-close periodically; keep listening until stopped
+            if (keepListeningRef.current) {
+              recognitionRestartTimerRef.current = window.setTimeout(() => {
+                recognitionRestartTimerRef.current = null;
+                spawnRecognizer();
+              }, 220);
+            }
+          };
+
+          recognitionRef.current = rec;
+          try {
+            rec.start();
+          } catch {
+            if (keepListeningRef.current) {
+              recognitionRestartTimerRef.current = window.setTimeout(() => {
+                recognitionRestartTimerRef.current = null;
+                spawnRecognizer();
+              }, 450);
+            }
+          }
         };
-        mediaRecorderRef.current = recorder;
-        recorder.start();
+
+        spawnRecognizer();
+      } else {
+        // Fallback: segmented MediaRecorder -> /api/tosh/transcribe
+        const startSegmentRecorder = () => {
+          if (!keepListeningRef.current || !micStreamRef.current) return;
+          const recorder = new MediaRecorder(micStreamRef.current);
+          const chunks: BlobPart[] = [];
+          recorder.ondataavailable = (e) => {
+            if (e.data.size > 0) chunks.push(e.data);
+          };
+          recorder.onstop = () => {
+            const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+            if (blob.size < 400) {
+              if (keepListeningRef.current) startSegmentRecorder();
+              return;
+            }
+            const reader = new FileReader();
+            reader.onloadend = async () => {
+              const base64 = String(reader.result || '');
+              if (base64) {
+                setIsProcessing(true);
+                try {
+                  const resp = await fetch('/api/tosh/transcribe', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ audioBase64: base64, mimeType: blob.type }),
+                  });
+                  const data = await parseApiJson<{ transcript?: string }>(resp);
+                  setIsProcessing(false);
+                  const tx = (data.transcript || '').trim();
+                  if (tx && !isLikelySelfEcho(tx)) {
+                    stopSpeakingRef.current?.();
+                    setInputValue('');
+                    void sendCommandRef.current?.(tx);
+                  }
+                } catch {
+                  setIsProcessing(false);
+                }
+              }
+              if (keepListeningRef.current) {
+                startSegmentRecorder();
+              }
+            };
+            reader.readAsDataURL(blob);
+          };
+          mediaRecorderRef.current = recorder;
+          recorder.start();
+        };
+        startSegmentRecorder();
       }
     } catch (err) {
       stopVoiceCapture();
@@ -1645,7 +1790,7 @@ export default function App() {
         },
       ]);
     }
-  }, [deviceTarget, isListening, sendCommand, stopVoiceCapture]);
+  }, [deviceTarget, isLikelySelfEcho, isListening, stopVoiceCapture]);
 
   const handleResolveAuth = useCallback(
     (turnId: string, reqId: string, appId: AppId, granted: boolean, pendingPrompt: string) => {
@@ -1756,49 +1901,20 @@ export default function App() {
     [activeSettings, applyExecutedActions, apps, deviceTarget, speakText]
   );
 
-  const coreState: CoreState = isListening
-    ? 'listening'
-    : isProcessing
+  const coreState: CoreState = isProcessing
     ? 'processing'
     : isSpeaking
     ? 'speaking'
+    : isListening
+    ? 'listening'
     : 'standby';
-
-  // ChatGPT Live Talk hands-free auto-listen loop after TOSH finishes speaking
-  useEffect(() => {
-    const prevSpeaking = wasSpeakingForLiveRef.current;
-    wasSpeakingForLiveRef.current = isSpeaking;
-
-    if (
-      prevSpeaking &&
-      !isSpeaking &&
-      liveTalkOpen &&
-      liveHandsFree &&
-      !activeSettings.voiceMuted &&
-      !isListening &&
-      !isProcessing
-    ) {
-      const timer = window.setTimeout(() => {
-        void toggleVoiceCapture();
-      }, 450);
-      return () => window.clearTimeout(timer);
-    }
-  }, [
-    activeSettings.voiceMuted,
-    isListening,
-    isProcessing,
-    isSpeaking,
-    liveHandsFree,
-    liveTalkOpen,
-    toggleVoiceCapture,
-  ]);
 
   const handleOpenLiveTalk = useCallback(() => {
     setLiveTalkOpen(true);
-    if (!isListening && !isProcessing && !isSpeaking) {
+    if (!isListening && !keepListeningRef.current) {
       void toggleVoiceCapture();
     }
-  }, [isListening, isProcessing, isSpeaking, toggleVoiceCapture]);
+  }, [isListening, toggleVoiceCapture]);
 
   const handleCloseLiveTalk = useCallback(() => {
     setLiveTalkOpen(false);
@@ -2115,9 +2231,9 @@ export default function App() {
     ]
   );
 
-  // Continuous hands-free "Hey TOSH" wake-word listener
+  // Continuous hands-free "Hey TOSH" wake-word listener (stays active even while speaking)
   useEffect(() => {
-    if (!activeSettings.wakeWordEnabled || isListening || isSpeaking || isProcessing) return;
+    if (!activeSettings.wakeWordEnabled || isListening) return;
     const SpeechRec =
       (window as unknown as { SpeechRecognition?: new () => unknown }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
@@ -2145,15 +2261,18 @@ export default function App() {
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const res = ev.results[i];
         const transcript = res[0].transcript.trim();
+        if (isLikelySelfEcho(transcript)) continue;
         const wakeMatch = transcript.match(/\b(?:hey|okay|ok|hi)?\s*tosh[\s,.:!]*(.*)$/i);
         if (wakeMatch) {
           const remainder = (wakeMatch[1] || '').trim();
           if (remainder.length >= 3 && res.isFinal) {
+            stopSpeakingRef.current?.();
             playTimerChime(Math.min(50, activeSettings.volume));
             try { rec.stop(); } catch { /* ignore */ }
-            void sendCommand(remainder);
+            void sendCommandRef.current?.(remainder);
             break;
           } else if (res.isFinal && remainder.length < 3) {
+            stopSpeakingRef.current?.();
             playTimerChime(Math.min(50, activeSettings.volume));
             try { rec.stop(); } catch { /* ignore */ }
             void toggleVoiceCapture();
@@ -2171,7 +2290,7 @@ export default function App() {
           if (!cancelled) {
             try { rec.start(); } catch { /* ignore */ }
           }
-        }, 700);
+        }, 500);
       }
     };
 
@@ -2189,7 +2308,7 @@ export default function App() {
         // Ignore cleanup stop errors
       }
     };
-  }, [activeSettings.volume, activeSettings.wakeWordEnabled, isListening, isProcessing, isSpeaking, sendCommand, toggleVoiceCapture]);
+  }, [activeSettings.volume, activeSettings.wakeWordEnabled, isLikelySelfEcho, isListening, toggleVoiceCapture]);
 
   const handleGenerateBriefing = useCallback(async () => {
     setBriefingLoading(true);
@@ -2805,6 +2924,7 @@ export default function App() {
       <ToshVoiceHud
         hidden={liveTalkOpen}
         coreState={coreState}
+        isListening={isListening}
         amplitude={amplitude}
         liveTranscript={inputValue}
         lastSpokenText={lastSpokenText}
@@ -2817,11 +2937,19 @@ export default function App() {
       <LiveTalkModal
         open={liveTalkOpen}
         coreState={coreState}
+        isListening={isListening}
         amplitude={amplitude}
         liveTranscript={inputValue}
         latestTurn={turns.length > 0 ? turns[turns.length - 1] : null}
         handsFreeLoop={liveHandsFree}
-        onToggleHandsFreeLoop={() => setLiveHandsFree((prev) => !prev)}
+        onToggleHandsFreeLoop={() => {
+          setLiveHandsFree((prev) => {
+            const next = !prev;
+            if (next && !isListening) void toggleVoiceCapture();
+            if (!next && isListening) stopVoiceCapture();
+            return next;
+          });
+        }}
         voiceMuted={activeSettings.voiceMuted}
         onToggleMute={() => updateSettings({ voiceMuted: !activeSettings.voiceMuted })}
         onStartListening={() => void toggleVoiceCapture()}

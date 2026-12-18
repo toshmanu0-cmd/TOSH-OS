@@ -1,9 +1,10 @@
-import { Mic, Square, Volume2, X } from 'lucide-react';
+import { Mic, Square, VolumeX } from 'lucide-react';
 import { CoreState, ProteusEmblem } from './AcousticCore';
 
 interface ToshVoiceHudProps {
   hidden?: boolean;
   coreState: CoreState;
+  isListening: boolean;
   amplitude: number;
   liveTranscript: string;
   lastSpokenText: string;
@@ -18,6 +19,7 @@ const BAR_WEIGHTS = [0.35, 0.58, 0.82, 1, 0.72, 0.94, 0.85, 0.62, 0.9, 0.75, 0.4
 export function ToshVoiceHud({
   hidden,
   coreState,
+  isListening,
   amplitude,
   liveTranscript,
   lastSpokenText,
@@ -27,7 +29,7 @@ export function ToshVoiceHud({
   onStartVoice,
 }: ToshVoiceHudProps) {
   if (hidden) return null;
-  const isVisible = coreState !== 'standby';
+  const isVisible = coreState !== 'standby' || isListening;
 
   if (!isVisible && !wakeWordEnabled) return null;
 
@@ -40,7 +42,7 @@ export function ToshVoiceHud({
           className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-slate-300/80 bg-white/90 px-3.5 py-1.5 text-xs font-medium text-slate-800 shadow-lg backdrop-blur-md hover:border-amber-500/60 dark:border-white/15 dark:bg-[#12151C]/90 dark:text-slate-100 transition-colors cursor-pointer"
         >
           <ProteusEmblem spinning={false} size={18} activeColor="#38BDF8" coreColor="#F59E0B" />
-          <span>Say &ldquo;Hey TOSH&rdquo; or click to speak</span>
+          <span>Say &ldquo;Hey TOSH&rdquo; or click to start always-listening</span>
           <Mic className="h-3.5 w-3.5 text-amber-500" />
         </button>
       </div>
@@ -50,6 +52,17 @@ export function ToshVoiceHud({
   const activeColor =
     coreState === 'speaking' ? '#38BDF8' : coreState === 'processing' ? '#E59A3C' : '#60A5FA';
   const boost = Math.max(0.18, amplitude);
+
+  const headingText =
+    coreState === 'speaking'
+      ? isListening
+        ? 'TOSH speaking · Mic still listening'
+        : 'TOSH speaking'
+      : coreState === 'processing'
+      ? isListening
+        ? 'TOSH thinking · Mic still listening'
+        : 'TOSH is thinking'
+      : 'TOSH always listening';
 
   return (
     <div
@@ -70,15 +83,11 @@ export function ToshVoiceHud({
 
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-display text-xs font-semibold tracking-wide text-slate-900 dark:text-white">
-              {coreState === 'listening'
-                ? 'TOSH is listening'
-                : coreState === 'processing'
-                ? 'TOSH is thinking'
-                : 'TOSH speaking'}
+            <span className="font-display text-xs font-semibold tracking-wide text-slate-900 dark:text-white truncate">
+              {headingText}
             </span>
 
-            <div className="flex h-4 items-center gap-0.5" aria-hidden="true">
+            <div className="flex h-4 items-center gap-0.5 shrink-0" aria-hidden="true">
               {BAR_WEIGHTS.map((w, idx) => {
                 const scale =
                   coreState === 'processing'
@@ -102,35 +111,43 @@ export function ToshVoiceHud({
           </div>
 
           <p className="truncate text-xs text-slate-600 dark:text-slate-300">
-            {coreState === 'listening'
-              ? liveTranscript || 'Speak naturally — ask anything or issue a system command...'
+            {liveTranscript
+              ? liveTranscript
+              : coreState === 'speaking'
+              ? isListening
+                ? 'Speak anytime to interrupt, or click Stop when done...'
+                : lastSpokenText || 'Audio response active'
               : coreState === 'processing'
-              ? liveTranscript || 'Coordinating tools & response...'
-              : lastSpokenText || 'Audio response active'}
+              ? 'Coordinating tools & response...'
+              : 'Always listening — speak commands anytime until you click Stop...'}
           </p>
         </div>
 
-        {coreState === 'listening' ? (
-          <button
-            type="button"
-            onClick={onStopListening}
-            aria-label="Stop listening"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-medium text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 cursor-pointer"
-          >
-            <Square className="h-3 w-3 fill-current" />
-            <span>Send</span>
-          </button>
-        ) : coreState === 'speaking' ? (
-          <button
-            type="button"
-            onClick={onStopSpeaking}
-            aria-label="Stop TOSH voice"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <Volume2 className="h-3.5 w-3.5" />
-            <X className="h-3 w-3" />
-          </button>
-        ) : null}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {coreState === 'speaking' && (
+            <button
+              type="button"
+              onClick={onStopSpeaking}
+              aria-label="Interrupt TOSH voice"
+              title="Interrupt TOSH speech (keep listening)"
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer whitespace-nowrap"
+            >
+              <VolumeX className="h-3.5 w-3.5" />
+              <span>Interrupt</span>
+            </button>
+          )}
+          {isListening && (
+            <button
+              type="button"
+              onClick={onStopListening}
+              aria-label="Stop always listening"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 cursor-pointer whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>Stop</span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
